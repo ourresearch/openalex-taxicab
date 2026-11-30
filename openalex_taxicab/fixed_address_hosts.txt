@@ -327,3 +327,8 @@ revistas.ucv.edu.pe
 revistas.uncp.edu.pe
 revistas.uss.edu.pe
 revistes.eapc.gencat.cat
+
+# Asked on 30 Nov 2026 (oxjob #2381): Durham Research Online moved to Worktribe; its record pages and files show
+# 44.208.99.237 and Zyte a Cloudflare challenge (37% of 15,417 TaxiCab fetches stored in the 30 days to 30 Nov). Listed
+# so its pages come through the day it allows us.
+durham-repository.worktribe.com
