@@ -4,6 +4,8 @@ import types
 import unittest
 from unittest.mock import patch
 
+import tenacity
+
 sys.modules.setdefault("unidecode", types.SimpleNamespace(unidecode=lambda value: value))
 sys.modules.setdefault("magic", types.SimpleNamespace(Magic=lambda mime=True: types.SimpleNamespace(from_buffer=lambda content: "text/html")))
 
@@ -19,6 +21,7 @@ from openalex_taxicab.http_cache import (
     http_get,
     jbc_fulltext_url_from_url,
     linkinghub_redirect,
+    meta_refresh_redirect,
     sciencedirect_article_url_from_pdf_asset,
 )
 
@@ -1702,6 +1705,216 @@ class LinkinghubStubTests(unittest.TestCase):
         self.assertEqual(calls.call_count, 2)
         self.assertEqual(calls.call_args_list[1].args[0], "https://redjournal.org/retrieve/pii/S0360301626016445")
         self.assertIn("The article", r.content)
+
+
+# USP's theses site's "Redirecionando..." stub as stored (taxicab_id 88241ea0-7a5a-490d-bc8f-5bcd71d0ee71, 1,195 bytes)
+_USP_STUB = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <!-- Google Tag Manager -->
+  <script>
+  (function(w,d,s,l,i){
+      w[l]=w[l]||[];w[l].push({'gtm.start': new Date().getTime(),event:'gtm.js'});
+      var f=d.getElementsByTagName(s)[0],
+          j=d.createElement(s),
+          dl=l!='dataLayer'?'&l='+l:'';
+      j.async=true;
+      j.src='https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+  })(window,document,'script','dataLayer','GTM-TK26HK5H');
+  </script>
+  <!-- End Google Tag Manager -->
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Redirecionando...</title>
+  <meta http-equiv="refresh" content="0;url=./pt-br.html">
+  <script>
+    (function () {
+      var lang = new URLSearchParams(window.location.search).get('lang') || 'pt-br';
+      window.location.replace('./' + lang + '.html');
+    })();
+  </script>
+</head>
+<body>
+  <!-- Google Tag Manager (noscript) -->
+  <noscript>
+  <iframe src='https://www.googletagmanager.com/ns.html?id=GTM-TK26HK5H'
+  height='0' width='0' style='display:none;visibility:hidden'></iframe>
+  </noscript>
+  <!-- End Google Tag Manager (noscript) -->
+</body>
+</html>
+"""
+_USP_URL = "https://teses.usp.br/teses/disponiveis/11/11140/tde-16082012-105301/"
+_USP_TARGET = "https://teses.usp.br/teses/disponiveis/11/11140/tde-16082012-105301/pt-br.html"
+_USP_THESIS = ('<html><head><title>Tese</title><meta name="citation_author" content="Silva, A.">'
+               '<meta name="citation_pdf_url" content="https://teses.usp.br/x.pdf"></head><body>Resumo</body></html>')
+
+
+def _stub(refresh_tag, title="Redirecting"):
+    return f'<html><head><title>{title}</title>{refresh_tag}</head><body></body></html>'
+
+
+def _page(content, url, status_code=200):
+    return ResponseObject(content=content, headers=[], status_code=status_code, url=url)
+
+
+class MetaRefreshStubTests(unittest.TestCase):
+    """oxjob #2739: a same-site, zero-delay meta-refresh stub is followed once instead of stored as the page."""
+
+    def test_usp_stub_target(self):
+        self.assertEqual(meta_refresh_redirect(_page(_USP_STUB, _USP_URL)), _USP_TARGET)
+        self.assertEqual(meta_refresh_redirect(_page(_USP_STUB.encode(), _USP_URL)), _USP_TARGET)
+
+    def test_tag_and_value_spellings(self):
+        url = "https://www.example.org/record/1"
+        for tag in ('<META HTTP-EQUIV="Refresh" CONTENT="0; URL=/record/1/full">',
+                    "<meta http-equiv='refresh' content='0;url=/record/1/full'>",
+                    '<meta content="0; url=\'/record/1/full\'" http-equiv="refresh">',
+                    '<meta http-equiv="refresh" content="0;URL=https://example.org/record/1/full">'):
+            self.assertIn(meta_refresh_redirect(_page(_stub(tag), url)),
+                          ("https://www.example.org/record/1/full", "https://example.org/record/1/full"), tag)
+
+    def test_www_aside_the_host_must_match(self):
+        tag = '<meta http-equiv="refresh" content="0; url=https://www.ec.europa.eu/research/doc?id=1&amp;x=2">'
+        self.assertEqual(meta_refresh_redirect(_page(_stub(tag), "https://ec.europa.eu/info/doc")),
+                         "https://www.ec.europa.eu/research/doc?id=1&x=2")
+
+    def test_never_another_host(self):
+        for tag, url in (
+                ('<meta http-equiv="Refresh" content="0; URL=https://login.microsoftonline.com/jsdisabled" />',
+                 "https://repo.example.edu/item/1"),
+                ("<meta http-equiv='refresh' content='0;url=https://www.bibliomed.org/x'>",
+                 "https://www.ejmanager.com/mnstemps/1/1.pdf"),
+                ('<meta http-equiv="refresh" content="0; url=http://escholarship.mcgill.ca/x">',
+                 "http://digitool.library.mcgill.ca/R/?func=1"),
+                ('<meta http-equiv="refresh" content="0; url=https://uwm.edu/libraries/retired/">',
+                 "https://dc.uwm.edu/etd/1"),
+                ('<meta http-equiv="refresh" content="0; url=https://www.gov.br/jbrj/pt-br/x">',
+                 "https://rodriguesia.jbrj.gov.br/x"),
+                ('<meta http-equiv="refresh" content="0; url=&#39;https://web.belga.press/share/1&#39;">',
+                 "https://share.belga.press/news/1"),
+                ('<meta http-equiv="refresh" content="0; url=https://cow.example-spam.casa/index.php">',
+                 "https://doisrpska.nub.rs/index.php/x")):
+            self.assertIsNone(meta_refresh_redirect(_page(_stub(tag), url)), tag)
+
+    def test_only_zero_delay(self):
+        for content in ("1; url=/x", "2;url=/x", "30", "1200; URL=https://bvbr.bib-bvb.de:443/F"):
+            tag = f'<meta http-equiv="refresh" content="{content}">'
+            self.assertIsNone(meta_refresh_redirect(_page(_stub(tag), "https://bvbr.bib-bvb.de/F/1")), content)
+
+    def test_not_inside_noscript_not_big_not_self_not_walled(self):
+        url = "https://site.example.org/a/"
+        noscript = _stub('<noscript><meta http-equiv="refresh" content="0;url=/a/?nojs=1"></noscript>')
+        self.assertIsNone(meta_refresh_redirect(_page(noscript, url)))
+        big = _stub('<meta http-equiv="refresh" content="0;url=/a/full">').replace(
+            '<body>', '<body>' + 'x' * 5000)
+        self.assertIsNone(meta_refresh_redirect(_page(big, url)))
+        self.assertIsNone(meta_refresh_redirect(_page(_stub('<meta http-equiv="refresh" content="0;url=./">'), url)))
+        home = _stub('<meta http-equiv="refresh" content="0;url=https://site.example.org/">')
+        self.assertIsNone(meta_refresh_redirect(_page(home, url)))
+        login = _stub('<meta http-equiv="refresh" content="0;url=/login-hol">', title="Sign in")
+        self.assertIsNone(meta_refresh_redirect(_page(login, url)))
+        self.assertIsNone(meta_refresh_redirect(_page(_USP_STUB, _USP_URL, status_code=404)))
+        self.assertIsNone(meta_refresh_redirect(_page(b"%PDF-1.7 0;url=./pt-br.html", _USP_URL)))
+        bad_scheme = _stub('<meta http-equiv="refresh" content="0;url=javascript:void(0)">')
+        self.assertIsNone(meta_refresh_redirect(_page(bad_scheme, url)))
+
+    def test_inert_markup_is_not_a_refresh(self):
+        url = "https://site.example.org/a/"
+        for head in ('<!-- <meta http-equiv="refresh" content="0;url=/a/full"> -->',
+                     '<script>var s = \'<meta http-equiv="refresh" content="0;url=/a/full">\';</script>',
+                     '<meta data-http-equiv="refresh" content="0;url=/a/full">',
+                     '<meta http-equiv="refresh-disabled" content="0;url=/a/full">',
+                     '<meta http-equiv="refresh" data-content="0;url=/a/full">'):
+            self.assertIsNone(meta_refresh_redirect(_page(_stub(head), url)), head)
+        quoted_gt = _stub('<meta name="x" content="a > b"><meta http-equiv="refresh" content="0;url=/a/full">')
+        self.assertEqual(meta_refresh_redirect(_page(quoted_gt, url)), "https://site.example.org/a/full")
+
+    def test_whole_delay_must_be_zero_and_fragments_dont_count(self):
+        url = "https://site.example.org/a/#top"
+        for delay in ("0.5", ".5", "05"):
+            tag = f'<meta http-equiv="refresh" content="{delay};url=/a/full">'
+            self.assertIsNone(meta_refresh_redirect(_page(_stub(tag), url)), delay)
+        zero = _stub('<meta http-equiv="refresh" content="0.0;url=/a/full#main">')
+        self.assertEqual(meta_refresh_redirect(_page(zero, url)), "https://site.example.org/a/full")
+        self.assertIsNone(meta_refresh_redirect(_page(_stub('<meta http-equiv="refresh" content="0;url=#new">'), url)))
+
+    def test_target_that_redirects_to_another_site_keeps_the_stub(self):
+        def zyte(url, params):
+            final = "https://login.example-sso.com/auth" if url.endswith("pt-br.html") else url
+            body = "<html><title>Entrar</title></html>" if url.endswith("pt-br.html") else _USP_STUB
+            return {"statusCode": 200, "url": final, "httpResponseHeaders": [],
+                    "httpResponseBody": base64.b64encode(body.encode()).decode()}
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=zyte) as calls:
+            r = http_get(_USP_URL)
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual(r.url, _USP_URL)
+        self.assertIn("Redirecionando", r.content)
+
+    def test_failing_target_is_asked_twice_and_the_stub_once(self):
+        def zyte(url, params):
+            if url.endswith("pt-br.html"):
+                return {"status": 503}
+            return {"statusCode": 200, "url": url, "httpResponseHeaders": [],
+                    "httpResponseBody": base64.b64encode(_USP_STUB.encode()).decode()}
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=zyte) as calls, \
+                patch.object(http_get.retry, "sleep", lambda seconds: None):
+            with self.assertRaises(tenacity.RetryError) as raised:
+                http_get(_USP_URL)
+        self.assertEqual([c.args[0] for c in calls.call_args_list], [_USP_URL, _USP_TARGET, _USP_TARGET])
+        self.assertEqual(raised.exception.last_attempt.result().status_code, 503)
+
+    def test_http_get_follows_the_stub_once_through_zyte(self):
+        def zyte(url, params):
+            body = _USP_THESIS if url.endswith("pt-br.html") else _USP_STUB
+            return {"statusCode": 200, "url": url, "httpResponseHeaders": [],
+                    "httpResponseBody": base64.b64encode(body.encode()).decode()}
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=zyte) as calls:
+            r = http_get(_USP_URL)
+        self.assertEqual([c.args[0] for c in calls.call_args_list], [_USP_URL, _USP_TARGET])
+        self.assertEqual(r.url, _USP_TARGET)
+        self.assertIn("citation_pdf_url", r.content)
+
+    def test_http_get_follows_one_hop_only(self):
+        def zyte(url, params):  # every page is a stub pointing one level deeper
+            return {"statusCode": 200, "url": url, "httpResponseHeaders": [],
+                    "httpResponseBody": base64.b64encode(_stub(
+                        '<meta http-equiv="refresh" content="0;url=./next/">').encode()).decode()}
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=zyte) as calls:
+            r = http_get("https://site.example.org/a/")
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual(r.url, "https://site.example.org/a/next/")
+
+    def test_http_get_direct_route_follows_directly(self):
+        class Resp:
+            def __init__(self, url):
+                self.url, self.status_code, self.headers = url, 200, {}
+
+        def direct(url, **kwargs):
+            body = _USP_THESIS if url.endswith("pt-br.html") else _USP_STUB
+            return Resp(url), body.encode()
+
+        with patch("openalex_taxicab.http_cache.get_within_budget", side_effect=direct) as fetches, \
+                patch("openalex_taxicab.http_cache.call_with_zyte_api") as zyte:
+            r = http_get(_USP_URL, force_direct=True)
+        self.assertEqual([c.args[0] for c in fetches.call_args_list], [_USP_URL, _USP_TARGET])
+        zyte.assert_not_called()
+        self.assertIn("citation_pdf_url", r.content)
+
+    def test_http_get_fixed_address_route_follows(self):
+        def fixed(url, verify):
+            return _page(_USP_THESIS if url.endswith("pt-br.html") else _USP_STUB, url)
+
+        with patch("openalex_taxicab.http_cache._fetch_from_fixed_address", side_effect=fixed) as fetches, \
+                patch("openalex_taxicab.http_cache.call_with_zyte_api") as zyte:
+            r = http_get(_USP_URL)
+        self.assertEqual([c.args[0] for c in fetches.call_args_list], [_USP_URL, _USP_TARGET])
+        zyte.assert_not_called()
+        self.assertEqual(r.url, _USP_TARGET)
 
 
 if __name__ == "__main__":

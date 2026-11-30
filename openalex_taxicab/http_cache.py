@@ -1,4 +1,5 @@
 from base64 import b64decode
+from html.parser import HTMLParser
 import os
 import re
 import socket
@@ -418,6 +419,106 @@ def linkinghub_redirect(r):
     return target
 
 
+# A page this small whose meta refresh fires at once is a stub that only points to the real page.
+META_REFRESH_MAX_BYTES = 4096
+# The delay, then the target: "0;url=./pt-br.html", "0; URL='/x'", "0, /x"
+_REFRESH_VALUE = re.compile(r'^\s*(\d*(?:\.\d*)?)\s*(?:[;,]\s*(?:url\s*=\s*)?(.*))?$', re.IGNORECASE | re.DOTALL)
+
+
+class _RefreshTags(HTMLParser):
+    """The content of every <meta http-equiv="refresh"> outside <noscript>. The parser skips comments and the
+    insides of <script> and <style>, matches attribute names exactly and unescapes their values."""
+
+    def __init__(self):
+        super().__init__()
+        self.noscript = 0
+        self.contents = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'noscript':
+            self.noscript += 1
+        elif tag == 'meta' and not self.noscript:
+            attrs = {name: value or '' for name, value in attrs}
+            if attrs.get('http-equiv', '').strip().lower() == 'refresh':
+                self.contents.append(attrs.get('content', ''))
+
+    def handle_endtag(self, tag):
+        if tag == 'noscript' and self.noscript:
+            self.noscript -= 1
+
+
+def _refresh_contents(content):
+    parser = _RefreshTags()
+    try:
+        parser.feed(content)
+        parser.close()
+    except Exception:  # an unparseable stub is left as it is
+        return []
+    return parser.contents
+
+
+def _site(url):
+    host = (urlsplit(url).hostname or '').lower()
+    return host[4:] if host.startswith('www.') else host
+
+
+def _same_site(url, other):
+    """The same host, www. aside. Parent and sibling hosts don't count: in stored stubs they led only to home pages
+    and notices (dc.uwm.edu to uwm.edu's "Digital Commons has been retired"), and a parent can be a public suffix
+    that serves another site (a journal on rodriguesia.jbrj.gov.br pointing to www.gov.br)."""
+    a = _site(url)
+    return bool(a) and a == _site(other)
+
+
+def meta_refresh_redirect(r):
+    """oxjob #2739: some sites answer a record URL with a tiny page whose only job is a zero-delay meta refresh to
+    the real page. USP's theses site (teses.usp.br) has done so for every record since July 2026: a 1.2 KB
+    "Redirecionando..." page, `<meta http-equiv="refresh" content="0;url=./pt-br.html">`, which Taxicab stored as
+    the thesis page (~45K theses, 2026 theses 27 of 2,812 with a PDF link). Returns the refresh target when the page
+    is such a stub: status 200, HTML under META_REFRESH_MAX_BYTES, delay 0, not inside <noscript>, a comment or a
+    script, an http(s) target on the same host that isn't the page itself or the site's root, and not a page
+    page_class marks (login, bot wall, shell). Never another site: login.microsoftonline.com and spam lander stubs
+    point off-site. Following one is what a browser does, as Taxicab already does for an HTTP redirect."""
+    if getattr(r, 'status_code', None) != 200:
+        return None
+    content = r.content or ''
+    # len() first: this runs on every page http_get returns, and a page longer than the cap in characters is longer
+    # in bytes too
+    if len(content) > META_REFRESH_MAX_BYTES or (isinstance(content, bytes) and has_pdf_magic(content)):
+        return None
+    if isinstance(content, bytes):
+        content = content.decode('utf-8', 'ignore')
+    elif len(content.encode('utf-8', 'ignore')) > META_REFRESH_MAX_BYTES:
+        return None
+    page_url = r.url or ''
+    contents = _refresh_contents(content)
+    if not contents:
+        return None
+    value = _REFRESH_VALUE.match(contents[0])
+    # the whole delay must be zero ("0", "0.0"; never "0.5"); a page that refreshes later is a page, not a stub
+    if not value or not value.group(1).strip('.') or float(value.group(1)) != 0:
+        return None
+    target = (value.group(2) or '').strip().strip('\'"').strip()
+    if not target:
+        return None
+    try:
+        parts = urlsplit(urljoin(page_url, target))._replace(fragment='')
+        parts.port  # noqa: B018 (raises ValueError on a malformed port)
+    except ValueError:
+        return None
+    target = parts.geturl()
+    if parts.scheme not in ('http', 'https') or target == urlsplit(page_url)._replace(fragment='').geturl():
+        return None
+    if parts.path in ('', '/') and not parts.query:  # a home page is never the record
+        return None
+    if not _same_site(page_url, target):
+        return None
+    if page_class.classify(content, 'html', 200, page_url) != 'html':
+        return None
+    logger.info(f'Found meta refresh stub at {page_url}: {target}')
+    return target
+
+
 def _is_empty_dspace7_shell(content):
     """DSpace 7 without server-side rendering returns a bare Angular SPA shell (`<ds-app></ds-app>`) with no
     metadata. Some DSpace 7 instances use Angular Universal (SSR) and include full content; only the empty
@@ -664,7 +765,8 @@ def http_get(url,
              redirected_url=None,
              attempt_n=0,
              doi=None,
-             force_direct=False):
+             force_direct=False,
+             follow_meta_refresh=True):
     """
     Unified function that handles both DOI resolution and Zyte API calls.
 
@@ -672,9 +774,41 @@ def http_get(url,
     this when retrying a page Zyte was banned from (oxjob #1712: 36% of those load directly). One
     exception: a direct fetch that lands on Elsevier linkinghub's "Redirecting" stub follows its
     target the normal way, which may use Zyte (oxjob #1790).
+
+    follow_meta_refresh: a same-site, zero-delay meta-refresh stub (meta_refresh_redirect) is followed once, by
+    the same route, and the target's response is returned instead (oxjob #2739). The follow passes False: one hop.
     """
     headers = headers or {}
     start_time = time()
+
+    def meta_refresh_target_response(r, request_headers=dict(headers)):
+        """The target's response when r is a meta-refresh stub, else None. A target that HTTP-redirects to another
+        site gives the stub back, as stored before: the follow never trades a stub for another site's page. A target
+        that fails gives the failure, so the retry lane fetches the URL again instead of keeping the stub."""
+        target = meta_refresh_redirect(r) if follow_meta_refresh else None
+        if not target:
+            return None
+        logger.info(f"Following meta refresh stub at {r.url} to {target}")
+        followed = http_get(
+            url=target,
+            headers=request_headers,
+            read_timeout=read_timeout,
+            connect_timeout=connect_timeout,
+            stream=stream,
+            publisher=publisher,
+            session_id=session_id,
+            ask_slowly=ask_slowly,
+            verify=verify,
+            cookies=cookies,
+            attempt_n=attempt_n,
+            doi=doi,
+            force_direct=force_direct,
+            follow_meta_refresh=False,
+        )
+        if followed.status_code == 200 and not _same_site(r.url, followed.url or target):
+            logger.info(f"Meta refresh target {target} landed on {followed.url}, another site; keeping the stub")
+            return r
+        return followed
     os.environ["HTTP_PROXY"] = ""
 
     # Use redirected URL if provided (from retry mechanism)
@@ -778,7 +912,8 @@ def http_get(url,
         # resolution, so a handle that lands on a listed repository counts too).
         r = _fetch_from_fixed_address(url, verify)
         if r is not None:
-            return r
+            followed = meta_refresh_target_response(r)
+            return r if followed is None else followed
 
         # Direct fetch for open-access sites that don't need Zyte, and for direct retries
         if force_direct or is_direct_fetch_url(url):
@@ -820,8 +955,12 @@ def http_get(url,
                         ask_slowly=ask_slowly,
                         verify=verify,
                         cookies=cookies,
-                        attempt_n=attempt_n
+                        attempt_n=attempt_n,
+                        follow_meta_refresh=follow_meta_refresh,
                     )
+                followed = meta_refresh_target_response(r)
+                if followed is not None:
+                    return followed
                 if _is_empty_dspace7_shell(r.content):
                     # DSpace 7 bitstream/download URLs: rewrite to REST API
                     # content endpoint to get the actual PDF
@@ -986,8 +1125,12 @@ def http_get(url,
                     ask_slowly=ask_slowly,
                     verify=verify,
                     cookies=cookies,
-                    attempt_n=attempt_n
+                    attempt_n=attempt_n,
+                    follow_meta_refresh=follow_meta_refresh,
                 )
+            followed = meta_refresh_target_response(r)
+            if followed is not None:
+                return followed
 
             # oxjob #1790: DSpace 7 shells fetched through Zyte (digital.library.adelaide.edu.au, lenus.ie: ~77K
             # stored empty in 14 days of Oct 2026) get the same REST API metadata as the direct path above
@@ -1016,6 +1159,7 @@ def http_get(url,
                     cookies=cookies,
                     attempt_n=attempt_n,
                     doi=doi,
+                    follow_meta_refresh=follow_meta_refresh,
                 )
                 # oxjob #1790: a society site sometimes sends /fulltext to the journal's home page (gastrojournal.org,
                 # 47 of 86 in the 2 Nov pilot; the same URLs gave the article minutes later). A home page is never the
