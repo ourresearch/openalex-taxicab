@@ -45,6 +45,16 @@ DIRECT_FETCH_URLS = [
     "researchprofiles.ku.dk",
 ]
 
+# oxjob #2741: SophiA Biblioteca Web answers every client with a JS validation page (page_class.SOPHIA_VALIDATION)
+# from Nov 2026; a browser render that waits for the record's citation meta gets the record (6 of 6 on 30 Nov 2026, four
+# hosts). These hosts get a browser render with SOPHIA_ACTIONS.
+SOPHIA_HOSTS = (
+    "repositorio.unicamp.br",
+    "acervus.unicamp.br",
+    "biblioteca.sophia.com.br",
+    "biblioteca.slmandic.edu.br",
+)
+
 BROWSER_HTML_URLS = [
     "asmedigitalcollection.asme.org",
     "cghjournal.org",
@@ -67,6 +77,14 @@ BROWSER_HTML_URLS = [
     "ncbi.nlm.nih.gov",
     "pmc.ncbi.nlm.nih.gov",
     "preprints.org",
+    *SOPHIA_HOSTS,
+]
+# Wait for SophiA's record meta (attached once validation passes, up to 15 s), then 3 s more for the body and its file
+# links (14 KB of head at the meta, 50 KB of page 3 s later).
+SOPHIA_ACTIONS = [
+    {"action": "waitForSelector", "timeout": 15,
+     "selector": {"type": "css", "state": "attached", "value": "meta[name='citation_title']"}},
+    {"action": "waitForTimeout", "timeout": 3},
 ]
 
 CRAWLERA_KEY = os.environ.get("CRAWLERA_KEY")
@@ -735,8 +753,9 @@ def _fetch_from_fixed_address(url, verify):
     kind = page_class.classify(body, 'pdf' if is_pdf else 'html', resp.status_code, resp.url)
     if not fixed_address.let_through(resp.status_code, kind):
         logger.info(f"Fixed-address fetch of {url} not let through ({resp.status_code}, {kind}); using the usual route")
-        # A listed page that redirected off-site and was refused there says nothing about the listed repository.
-        if fixed_address.is_listed(resp.url or url):
+        # A listed page that redirected off-site and was refused there says nothing about the listed repository, and a
+        # sign-in or not-found page answers for that one item (a restricted file), not for the address (oxjob #2741).
+        if fixed_address.is_listed(resp.url or url) and kind not in ('login', 'not_found'):
             fixed_address.mark_refused(url)
         return None
     logger.info(f"Fixed-address fetch of {url}: {resp.status_code}, {kind}")
@@ -1063,6 +1082,8 @@ def http_get(url,
             elif 'medsciencegroup.us' in url:
                 zyte_params["requestCookies"] = [
                     {"name": "queryhead1", "value": "true", "domain": "medsciencegroup.us"}]
+            elif any(re.search(f"(^|[./])({re.escape(host)})(/|$)", url) for host in SOPHIA_HOSTS):
+                zyte_params["actions"] = SOPHIA_ACTIONS
 
         # Make the API call
         zyte_api_response = call_with_zyte_api(url, zyte_params)

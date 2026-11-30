@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>Verifying…</title>
+          <body style="max-width:600px;margin:40px auto;font-family:sans-serif;line-height:1.6">
+          <p>Checking your browser…</p>
+          <script>
+          (async () => {
+            const input = new TextEncoder().encode("zenodo-clear-v3:21f2c254803b3cceeeb3e5b0ff34a745");
+            const digest = await crypto.subtle.digest("SHA-256", input);
+            const value = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+            document.cookie="zenodo_clear=v3." + value + "; path=/; max-age=86400; secure; samesite=Lax";
+            location.reload();
+          })();
+          </script>
+          <noscript>This site requires JavaScript. If you use a script or crawler, use the
+          <a href="/api">API</a>; otherwise <a href="/support">contact support</a>.</noscript>
+          </body>

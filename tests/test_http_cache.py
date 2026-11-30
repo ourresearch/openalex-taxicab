@@ -19,6 +19,7 @@ from openalex_taxicab.http_cache import (
     _ssrn_abstract_id,
     elsevier_journal_fulltext_url_from_pdf_viewer,
     http_get,
+    is_browser_html_url,
     jbc_fulltext_url_from_url,
     linkinghub_redirect,
     meta_refresh_redirect,
@@ -1116,6 +1117,28 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertTrue(captured["params"]["browserHtml"])
         self.assertEqual(response.url, article_url)
         self.assertIn("ScienceDirect article", response.content)
+
+    def test_http_get_renders_sophia_records_and_waits_for_their_meta(self):
+        # oxjob #2741: SophiA's validation page passes in a browser that waits for the record's citation meta
+        record_url = "https://repositorio.unicamp.br/Acervo/Detalhe/1179590"
+        captured = {}
+
+        def fake_call_with_zyte_api(url, params=None):
+            captured["params"] = params
+            return {
+                "statusCode": 200,
+                "url": record_url,
+                "browserHtml": "<html><head><meta name=\"citation_title\" content=\"Tese\"></head><body></body></html>",
+            }
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_call_with_zyte_api):
+            http_get(record_url)
+
+        self.assertTrue(captured["params"]["browserHtml"])
+        self.assertEqual(captured["params"]["actions"][0]["selector"]["value"], "meta[name='citation_title']")
+        for other in ("https://periodicos.sbu.unicamp.br/ojs/index.php/rua/article/view/1", "https://notunicamp.br/x"):
+            with self.subTest(other):
+                self.assertFalse(is_browser_html_url(other))
 
     def test_http_get_uses_browser_html_for_asme(self):
         article_url = "https://asmedigitalcollection.asme.org/PVP/proceedings/PVP2007/42878/379/324449"

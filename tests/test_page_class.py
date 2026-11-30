@@ -53,6 +53,27 @@ PDF_EMBEDDER_VIEWER = ('<!doctype html> <html> <head> <link rel="stylesheet" '
                        'href="chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css"> '
                        '<iframe type="application/pdf" src="about:blank"></iframe> </template> </body> </html>')
 
+# oxjob #2741: zenodo.org's JS cookie check, byte for byte as stored (taxicab_id 7091c6f5-74c0-46d2-a707-bb5568348ca0,
+# zenodo.org/record/4199984, 28 Nov 2026), and SophiA's validation page as stored for repositorio.unicamp.br/Acervo/Detalhe/
+# 1185806 (29 Nov 2026; its AntiForgeryToken value replaced by TOKEN, line ends and trailing spaces trimmed).
+ZENODO_CHECK = (Path(__file__).parent / "fixtures" / "soft_block" / "zenodo_verifying.html").read_bytes()
+SOPHIA_VALIDATION = (Path(__file__).parent / "fixtures" / "soft_block" / "sophia_validation.html").read_bytes()
+# Minimal Zenodo and SophiA record pages (shaped like zenodo.org/records/24609143 and biblioteca.sophia.com.br record pages):
+# neither carries the walls' markers
+ZENODO_RECORD = ("<!DOCTYPE html><html lang=\"en\"><head><title>Population-Based Projections of Place of Death | Zenodo"
+                 "</title><meta name=\"citation_title\" content=\"Population-Based Projections of Place of Death\">"
+                 "<meta name=\"citation_pdf_url\" content=\"https://zenodo.org/records/24609143/files/paper.pdf\">"
+                 "</head><body>" + "<p>Description of the record.</p>" * 40 + "</body></html>")
+SOPHIA_RECORD = ("<!DOCTYPE html><html lang=\"pt-BR\"><head><title>Terminal RI - Sophia Biblioteca Web</title>"
+                 "<meta name=\"citation_title\" content=\"Estudo de caso\"><meta name=\"citation_author\" content=\"Silva, A.\">"
+                 "<script src='/scripts/acervo/detalhe.js?build=1.223.0.0'></script></head><body>"
+                 + "<p>Resumo da obra.</p>" * 40 + "</body></html>")
+# HighWire's "DOI Not Found" page for a bioRxiv DOI not posted yet (as stored for 10.64898/2026.11.24.768857, 25 Nov 2026;
+# 29,922 bytes, shortened here)
+DOI_NOT_FOUND = ("<!DOCTYPE html><html lang=\"en\" dir=\"ltr\"><head>\n    <title>DOI Not Found | bioRxiv</title>  \n"
+                 "<meta name=\"type\" content=\"page\" /></head><body>" + "<nav>Browse bioRxiv</nav>" * 40
+                 + "<h1 class=\"title\" id=\"page-title\">DOI Not Found</h1></body></html>")
+
 LOGINS = {
     "OJS login": "<html><head><title>Login</title></head><body><form action=\"https://journal.example.ma/index.php/x/login/signIn\"><input type=\"password\" name=\"password\"></form></body></html>",
     "Cairn": "<html><head><title>Connectez-vous ou créez un compte. | Cairn.info</title></head><body>" + "x" * 3000 + "</body></html>",
@@ -141,6 +162,55 @@ class ClassifyTests(unittest.TestCase):
                 "be established.</body></html>")
         self.assertEqual(page_class.classify(body, "html", 200), "bot_wall")
 
+    def test_zenodo_cookie_check_is_a_wall(self):
+        self.assertEqual(len(ZENODO_CHECK), 914)
+        self.assertEqual(page_class.classify(ZENODO_CHECK, "html", 200), "bot_wall")
+        self.assertEqual(page_class.classify(ZENODO_RECORD, "html", 200), "html")
+        # a record that quotes the check's script is still a record
+        quoting = ZENODO_RECORD.replace("<p>Description", "<p>document.cookie=\"zenodo_clear=v3.abc\"; Description", 1)
+        self.assertEqual(page_class.classify(quoting, "html", 200), "html")
+
+    def test_sophia_validation_page_is_a_wall(self):
+        self.assertEqual(page_class.classify(SOPHIA_VALIDATION, "html", 200), "bot_wall")
+        self.assertEqual(page_class.classify(SOPHIA_RECORD, "html", 200), "html")
+        # one string alone is not the wall
+        text = SOPHIA_VALIDATION.decode()
+        self.assertEqual(page_class.classify(text.replace("validacao.js", "detalhe.js"), "html", 200), "html")
+        self.assertEqual(page_class.classify(text.replace("estamos validando", "obra de"), "html", 200), "html")
+
+    def test_highwire_doi_not_found_is_not_stored(self):
+        self.assertEqual(page_class.classify(DOI_NOT_FOUND, "html", 200), "not_found")
+        self.assertIn("not_found", page_class.NOT_STORED)
+        # an article that mentions the phrase is an article
+        body = ARTICLE.replace("<p>Abstract.", "<p>DOI Not Found | errors in reference lists. Abstract.")
+        self.assertEqual(page_class.classify(body, "html", 200), "html")
+        bmj = "<html><head><title>DOI Not Found  | Journal of Neurology, Neurosurgery &amp; Psychiatry</title></head></html>"
+        self.assertEqual(page_class.classify(bmj, "html", 200), "not_found")
+        self.assertEqual(page_class.classify(DOI_NOT_FOUND, "html", 404), "error")
+
+    def test_single_sign_on_redirects_are_logins(self):
+        for resolved in (
+            "https://www.u-gov.unifi.it/u-gov-sso/login?service=https%3A%2F%2Fflore.unifi.it%2Fau%2Flogin",
+            "https://iris.uniroma1.it/au/login?service=https%3A%2F%2Firis.uniroma1.it%2F%2Flogin%2Fcas",
+            "https://idp.uniroma1.it/idp/profile/SAML2/POST/SSO?execution=e1s2",
+            "https://login.stanford.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s1",
+            "https://sso.ut-capitole.fr/cas/login?service=https%3A%2F%2Fpublications.ut-capitole.fr%2Fcgi%2Fcas",
+            "https://idp.u-szeged.hu/simplesaml/module.php/core/loginuserpass.php?AuthState=_001d",
+            "https://login.microsoftonline.com/00449dde-2c61-47fa-81ef-e0761befef8d/saml2?SAMLRequest=hVJN",
+        ):
+            with self.subTest(resolved):
+                self.assertEqual(page_class.classify(ARTICLE, "html", 200, resolved), "login")
+        # the record pages those files belong to are pages, and a PDF is a PDF wherever it came from
+        self.assertEqual(page_class.classify(ARTICLE, "html", 200, "https://flore.unifi.it/handle/2158/1023456"), "html")
+        self.assertEqual(page_class.classify(b"%PDF-1.7", "pdf", 200, "https://iris.uniroma1.it/retrieve/x/a.pdf"), "pdf")
+        # a page that names a sign-in URL in its query is not the sign-in
+        mention = "https://repo.example.org/record/123?next=https://login.microsoftonline.com/t/saml2&from=/cas/login"
+        self.assertEqual(page_class.classify(ARTICLE, "html", 200, mention), "html")
+        # a sign-in URL's own error is an error, and a wall there is a wall
+        sso = "https://login.stanford.edu/idp/profile/SAML2/Redirect/SSO?execution=e1s1"
+        self.assertEqual(page_class.classify("<html>busy</html>", "html", 503, sso), "error")
+        self.assertEqual(page_class.classify(BOT_WALLS["cloudflare"], "html", 200, sso), "bot_wall")
+
     def test_other_statuses_are_errors(self):
         for status in (404, 410, 500, 503):
             self.assertEqual(page_class.classify("<html>gone</html>", "html", status), "error")
@@ -225,6 +295,19 @@ class HarvestTests(unittest.TestCase):
         r = self.harvest(LOGINS["Cairn"])
         self.assertEqual((r["page_class"], r["is_soft_block"]), ("login", True))
         self.h._store_content.assert_not_called()
+
+    def test_new_walls_are_reported_and_not_stored(self):
+        for name, body, url, kind in (
+            ("zenodo", ZENODO_CHECK.decode(), "https://zenodo.org/records/24609143", "bot_wall"),
+            ("sophia", SOPHIA_VALIDATION.decode(), "http://repositorio.unicamp.br/Acervo/Detalhe/1185806", "bot_wall"),
+            ("doi not found", DOI_NOT_FOUND, "https://www.biorxiv.org/lookup/doi/10.64898/2026.11.24.768857", "not_found"),
+            ("iris login", ARTICLE, "https://iris.uniroma1.it/au/login?service=https%3A%2F%2Firis.uniroma1.it", "login"),
+        ):
+            with self.subTest(name):
+                self.h._store_content.reset_mock()
+                r = self.harvest(body, url=url)
+                self.assertEqual((r["page_class"], r["is_soft_block"]), (kind, True))
+                self.h._store_content.assert_not_called()
 
     def test_article_is_stored(self):
         r = self.harvest(ARTICLE)

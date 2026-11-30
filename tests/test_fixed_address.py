@@ -119,6 +119,17 @@ class HttpGetRouteTests(unittest.TestCase):
         self.assertEqual(zyte.call_count, 1)
         self.assertTrue(fixed_address.usable(url))
 
+    def test_a_restricted_file_behind_sign_in_does_not_mark_the_repository(self):
+        # oxjob #2741: a restricted file that redirects to the repository's own sign-in answers for that file only
+        url = "https://repositorio.example.pt/retrieve/abc/thesis.pdf"
+        sign_in = "https://repositorio.example.pt/au/login?service=https%3A%2F%2Frepositorio.example.pt%2Flogin%2Fcas"
+        s = fake_session(answer(sign_in))
+        with patch.object(fixed_address, "session", return_value=s), \
+                patch("openalex_taxicab.http_cache.call_with_zyte_api", return_value=zyte_page(url)) as zyte:
+            http_get(url)
+        self.assertEqual(zyte.call_count, 1)
+        self.assertTrue(fixed_address.usable("https://repositorio.example.pt/handle/1/10"))
+
     def test_a_200_wall_falls_through_too(self):
         url = "https://repositorio.example.pt/handle/1/4"
         s = fake_session(answer(url, status=200, content=WALL))
