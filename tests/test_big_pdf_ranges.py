@@ -322,3 +322,10 @@ class HarvestOfABigPdfTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_zenodo_is_not_a_size_first_host():
+    """oxjob #2784: Zyte's HEAD on zenodo.org often takes over 20 s, and most Zenodo files are small (1 Dec 2026)."""
+    from openalex_taxicab.http_cache import RANGE_FIRST_HOSTS, _host_matches
+    assert not _host_matches("https://zenodo.org/records/24008021/files/paper.pdf", RANGE_FIRST_HOSTS)
+    assert _host_matches("https://teses.usp.br/teses/disponiveis/1/tese.pdf", RANGE_FIRST_HOSTS)

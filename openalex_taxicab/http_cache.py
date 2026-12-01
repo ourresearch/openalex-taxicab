@@ -796,12 +796,14 @@ _FILE_URL_RE = re.compile(r"\.pdf\b|/pdf\b|download|bitstream|/files?/|/content\
                           re.IGNORECASE)
 # Hosts whose failed PDF fetches were mostly files over the limit (1 Dec 2026 sample: 26-30 of 30) and that answer Range.
 # On them the plain GET's 520 often takes 40-55 s, leaving no time for ranges, so a file URL asks for its size first.
+# Not zenodo.org: most of its files are small and it gets tens of thousands of fetches a day; Zyte's HEAD there took
+# over 20 s on 43% of them (1 Dec 2026, 11:28-13:30 CT), which halved a 40,000-file campaign's rate and sent 10% of
+# its fetches past the request budget. A big Zenodo PDF still gets ranges after the plain GET's 520.
 RANGE_FIRST_HOSTS = (
     "teses.usp.br",
     "archaeologydataservice.ac.uk",
     "files.eric.ed.gov",
     "era.ed.ac.uk",
-    "zenodo.org",
 )
 _PDF_MEDIA_TYPES = ("application/octet-stream", "binary/octet-stream", "application/download",
                     "application/x-download", "application/force-download")
