@@ -236,6 +236,21 @@ class BigPdfRangeTests(unittest.TestCase):
             self.assertTrue(budget_released())
         self.assertLessEqual(len(fake.range_calls()), 4)  # of 7: the probe, two ranges, at most one already started
 
+    def test_a_host_of_big_files_asks_for_the_size_before_any_plain_get(self):
+        body = pdf_of(2500)
+        fake = FakeZyte(body)
+        r = self.get(fake, url="https://teses.usp.br/teses/disponiveis/1/tese.pdf")
+        self.assertEqual(r.content, body)
+        plain_gets = [j for _, j, _ in fake.calls if not j.get("httpRequestMethod") and not j.get("customHttpRequestHeaders")]
+        self.assertEqual(plain_gets, [])
+
+    def test_a_small_file_on_a_host_of_big_files_gets_one_head_then_the_plain_get(self):
+        fake = FakeZyte(pdf_of(CHUNK))
+        r = self.get(fake, url="https://teses.usp.br/teses/disponiveis/1/tese.pdf")
+        self.assertEqual(r.status_code, 520)
+        self.assertEqual(len(fake.head_calls()), 1)
+        self.assertEqual(len(fake.calls), 2)
+
     def test_other_zyte_answers_never_ask_for_the_size(self):
         fake = FakeZyte(pdf_of(2500), get_status=422)
         self.get(fake)

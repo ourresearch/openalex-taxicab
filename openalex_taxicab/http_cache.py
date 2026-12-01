@@ -794,6 +794,15 @@ RANGE_MIN_SECONDS = 12.0
 RANGE_STORE_SECONDS = 5.0
 _FILE_URL_RE = re.compile(r"\.pdf\b|/pdf\b|download|bitstream|/files?/|/content\b|viewcontent\.cgi|[?&]sequence=",
                           re.IGNORECASE)
+# Hosts whose failed PDF fetches were mostly files over the limit (1 Dec 2026 sample: 26-30 of 30) and that answer Range.
+# On them the plain GET's 520 often takes 40-55 s, leaving no time for ranges, so a file URL asks for its size first.
+RANGE_FIRST_HOSTS = (
+    "teses.usp.br",
+    "archaeologydataservice.ac.uk",
+    "files.eric.ed.gov",
+    "era.ed.ac.uk",
+    "zenodo.org",
+)
 _PDF_MEDIA_TYPES = ("application/octet-stream", "binary/octet-stream", "application/download",
                     "application/x-download", "application/force-download")
 _CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$", re.IGNORECASE)
@@ -1277,6 +1286,13 @@ def http_get(url,
                 zyte_params["actions"] = SOPHIA_ACTIONS
 
         # Make the API call
+        # oxjob #2784: on a host of big files, a big PDF is fetched in ranges before a plain GET can spend the budget
+        tried_ranges = _may_be_big_file(url, zyte_params) and _host_matches(url, RANGE_FIRST_HOSTS)
+        if tried_ranges:
+            big_pdf = _fetch_big_pdf_in_ranges(url)
+            if big_pdf is not None:
+                return big_pdf
+
         zyte_api_response = call_with_zyte_api(url, zyte_params)
         good_status_code = zyte_api_response.get('statusCode')
         bad_status_code = zyte_api_response.get('status')
@@ -1384,7 +1400,7 @@ def http_get(url,
             return r
         else:
             # oxjob #2784: Zyte's 520 is also its answer to a body over ~10 MB; a big PDF is fetched in byte ranges
-            if bad_status_code == 520 and _may_be_big_file(url, zyte_params):
+            if bad_status_code == 520 and not tried_ranges and _may_be_big_file(url, zyte_params):
                 big_pdf = _fetch_big_pdf_in_ranges(url)
                 if big_pdf is not None:
                     return big_pdf
