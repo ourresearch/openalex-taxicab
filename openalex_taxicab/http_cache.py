@@ -773,7 +773,10 @@ def _fetch_from_fixed_address(url, verify):
 # big PDFs (theses, books, reports) never stored and their works got no PDF link. Zyte passes a Range header through
 # and returns the site's 206, so after such a 520 on a file URL, a file the site serves as a PDF over the limit is
 # fetched in byte ranges under it and joined.
-RANGE_CHUNK_BYTES = 9_500_000
+# A file over this is too big for one Zyte answer; under it, a 520 is a ban, not size.
+RANGE_MIN_PDF_BYTES = 9_500_000
+# 8 MiB: some repositories answer a bigger range with only its first 8 MiB (digital.lib.utk.edu).
+RANGE_CHUNK_BYTES = 8 * 1024 * 1024
 # The first range is small: it checks the file (206, PDF bytes, total size, validators) in ~1 s before the big ones.
 RANGE_PROBE_BYTES = 65_536
 # 100 MB: in a 1,500-URL sample of failed PDF fetches (1 Dec 2026) the big ones were median 21 MB, p90 75 MB, 12 of
@@ -878,7 +881,7 @@ def _head_allows_ranges(url, key, stop_at):
     size = int(length) if length.isascii() and length.isdigit() else None
     is_pdf_type = "pdf" in media_type or media_type in _PDF_MEDIA_TYPES
     ok = (head.get("statusCode") == 200 and headers.get("accept-ranges", "").lower() != "none"
-          and (size is None or (is_pdf_type and RANGE_CHUNK_BYTES < size <= RANGE_MAX_PDF_BYTES)))
+          and (size is None or (is_pdf_type and RANGE_MIN_PDF_BYTES < size <= RANGE_MAX_PDF_BYTES)))
     if not ok:
         logger.info(f"Not a big PDF at {url}: HEAD {head.get('statusCode') or head.get('status')} {media_type!r} {size}")
     return ok
@@ -888,7 +891,7 @@ def _fetch_big_pdf_in_ranges(url):
     """The PDF at url, fetched in byte ranges through the Zyte API, or None to keep the answer we had.
 
     HEAD first (see _head_allows_ranges), then a small first range alone: it must be a 206 that starts like a PDF and
-    names a total over RANGE_CHUNK_BYTES and at most RANGE_MAX_PDF_BYTES. Only then the rest, in RANGE_CHUNK_BYTES
+    names a total over RANGE_MIN_PDF_BYTES and at most RANGE_MAX_PDF_BYTES. Only then the rest, in RANGE_CHUNK_BYTES
     ranges, RANGE_PARALLEL at a time; the first bad one stops the rest. Every range must be a 206 with exactly the
     bytes asked for, the same total and the same ETag / Last-Modified as the first, and must not repeat the file's
     opening bytes.
@@ -907,7 +910,7 @@ def _fetch_big_pdf_in_ranges(url):
         if first is None or not has_pdf_magic(first.body):
             return None
         total = first.total
-        if not RANGE_CHUNK_BYTES < total <= RANGE_MAX_PDF_BYTES:
+        if not RANGE_MIN_PDF_BYTES < total <= RANGE_MAX_PDF_BYTES:
             logger.info(f"Not fetching {url} in ranges: {total} bytes")
             return None
         if not _reserve_range_bytes(total, url):

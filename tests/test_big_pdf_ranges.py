@@ -104,6 +104,7 @@ def budget_released(seconds=2.0):
 
 
 @patch.object(http_cache, "RANGE_CHUNK_BYTES", CHUNK)
+@patch.object(http_cache, "RANGE_MIN_PDF_BYTES", CHUNK)
 @patch.object(http_cache, "RANGE_PROBE_BYTES", PROBE)
 @patch.object(http_cache, "RANGE_MAX_PDF_BYTES", 10 * CHUNK)
 @patch.object(http_cache, "RANGE_INFLIGHT_BYTES", 10 * CHUNK)
