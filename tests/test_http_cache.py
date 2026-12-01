@@ -155,6 +155,34 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.content, b"")
 
+    def test_wiley_pdf_stamped_by_a_zyte_account_gets_one_retry(self):
+        """A PDF stamped 'by <one of the Zyte accounts>' is asked for once more; a second one is not kept (oxjob #1291)."""
+        import zlib
+        from openalex_taxicab.http_cache import _without_zyte_wiley_account
+
+        def pdf(stamp):
+            body = zlib.compress(b"BT (" + stamp + b") Tj ET")
+            return ResponseObject(content=b"%PDF-1.7\nstream\n" + body + b"\nendstream\n%%EOF", headers=[],
+                                  status_code=200, url=url)
+
+        url = "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1111/ssqu.70219"
+        licensed = pdf(b"Downloaded from https://onlinelibrary.wiley.com/doi/10.1111/ssqu.70219 by Mount Vernon "
+                       b"Nazarene University, Wiley Online Library on [25/11/2026]")
+        anonymous = pdf(b"Downloaded from https://onlinelibrary.wiley.com/doi/10.1111/ssqu.70219, Wiley Online "
+                        b"Library on [01/12/2026]")
+
+        answers = [licensed, anonymous]
+        response = _without_zyte_wiley_account(lambda u: answers.pop(0), url)
+        self.assertIs(response, anonymous)
+
+        answers = [licensed, licensed, anonymous]
+        response = _without_zyte_wiley_account(lambda u: answers.pop(0), url)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(len(answers), 1)  # exactly one retry
+
+        answers = [anonymous]
+        self.assertIs(_without_zyte_wiley_account(lambda u: answers.pop(0), url), anonymous)
+
     def test_wiley_browser_exfil_rejects_truncated_pdf(self):
         """PDF-looking but incomplete bytes must never be stored as a PDF."""
         pdf_url = "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1111/ijsw.12018"

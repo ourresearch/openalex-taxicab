@@ -1,5 +1,6 @@
 import re
 import time
+import zlib
 from urllib.parse import urljoin
 
 from unidecode import unidecode
@@ -57,6 +58,51 @@ def has_pdf_magic(content):
         content = content.encode('utf-8', errors='replace')
     return content[:PDF_MAGIC_SCAN_PREFIX_BYTES].lstrip(PDF_MAGIC_LEADING_BYTES).startswith(b'%PDF-')
 
+
+
+# Wiley stamps every page of a PDF with who it served the file to: "Downloaded from <url> by <account>, Wiley Online
+# Library on [date]" under an institution's licence, the same without "by <account>" for an anonymous visitor.
+_WILEY_NAMED_STAMP_RE = re.compile(rb"Downloaded from \S+? by (.{1,120}?), Wiley Online Library on")
+_WILEY_ANON_STAMP_RE = re.compile(rb"Downloaded from \S+?, Wiley Online Library on")
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n")
+
+
+# The accounts Wiley serves some Zyte exits as (oxjob #1291): a file stamped with one is that subscriber's, not a reader's.
+ZYTE_WILEY_ACCOUNTS = {"Mount Vernon Nazarene University", "Readcube (Labtiva Inc.)", "University of Washington"}
+
+
+def is_zyte_wiley_account_pdf(content):
+    return wiley_pdf_account(content) in ZYTE_WILEY_ACCOUNTS
+
+
+def wiley_pdf_account(content, max_streams=40, max_stream_bytes=64_000):
+    """The account a Wiley PDF says it was downloaded by (e.g. "Mount Vernon Nazarene University"), else None.
+
+    The stamp sits in one of the first page streams; small streams are inflated until it is found.
+    """
+    if not has_pdf_magic(content):
+        return None
+    i = 0
+    for _ in range(max_streams):
+        m = _PDF_STREAM_RE.search(content, i)
+        if not m:
+            return None
+        end = content.find(b"endstream", m.end())
+        if end < 0:
+            return None
+        raw = content[m.end():end]
+        if len(raw) <= max_stream_bytes:
+            try:
+                text = zlib.decompressobj().decompress(raw)
+            except zlib.error:
+                text = raw
+            named = _WILEY_NAMED_STAMP_RE.search(text)
+            if named:
+                return named.group(1).replace(b"\\(", b"(").replace(b"\\)", b")").decode("latin-1")
+            if _WILEY_ANON_STAMP_RE.search(text):
+                return None
+        i = end + 9
+    return None
 
 def guess_mime_type(content):
     if has_pdf_magic(content):

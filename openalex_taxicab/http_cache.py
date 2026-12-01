@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from openalex_taxicab.deadline import MIN_CALL_SECONDS, ZYTE_TIMEOUT, DeadlineExceeded, bounded_timeout, time_left
 from openalex_taxicab import fixed_address, page_class, zyte_key
 from openalex_taxicab.log import _make_logger
-from .util import elapsed, has_pdf_magic
+from .util import elapsed, has_pdf_magic, is_zyte_wiley_account_pdf
 
 logger = _make_logger()
 
@@ -1052,7 +1052,7 @@ def http_get(url,
         # and the plain body strategies on the same DOIs (12/13 vs 5/13), so it
         # leads; the old strategies stay on as a fallback.
         if use_recipes and _looks_like_direct_pdf_url(url) and _is_wiley_browser_pdf_url(url):
-            return _fetch_wiley_pdf(url)
+            return _without_zyte_wiley_account(_fetch_wiley_pdf, url)
 
         # For hosts that gate direct PDF URLs with Cloudflare-style fingerprint
         # checks, fetch via the DOI landing page within a shared Zyte session.
@@ -1061,7 +1061,7 @@ def http_get(url,
             return _fetch_via_landing_page(url, doi)
 
         if use_recipes and _is_wiley_pdfdirect_url(url):
-            return _fetch_wiley_pdfdirect(url)
+            return _without_zyte_wiley_account(_fetch_wiley_pdfdirect, url)
 
         if use_recipes and _is_iop_article_pdf_url(url):
             return _fetch_iop_article_pdf(url, connect_timeout, read_timeout)
@@ -2510,6 +2510,19 @@ def _fetch_wiley_browser_pdf(url, attempts=3, timeout=180):
         return ResponseObject(content=content, headers=[], status_code=200, url=url)
 
     return ResponseObject(content=b"", headers=[], status_code=last_status, url=url)
+
+
+def _without_zyte_wiley_account(fetch, url):
+    """One retry when Wiley served the PDF as an account some Zyte exits map to; a second such PDF is not kept (oxjob #1291)."""
+    response = fetch(url)
+    if not is_zyte_wiley_account_pdf(response.content):
+        return response
+    logger.warning(f"Wiley served this PDF under a subscriber's licence; asking once more: {url}")
+    response = fetch(url)
+    if not is_zyte_wiley_account_pdf(response.content):
+        return response
+    logger.warning(f"Wiley served the retry under a subscriber's licence too; not keeping it: {url}")
+    return ResponseObject(content=b"", headers=[], status_code=520, url=url)
 
 
 def _fetch_wiley_pdf(url):
