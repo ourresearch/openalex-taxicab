@@ -1,4 +1,5 @@
 from base64 import b64decode
+from binascii import a2b_base64
 from html.parser import HTMLParser
 import os
 import re
@@ -19,6 +20,7 @@ from tenacity import retry, stop_after_attempt, stop_any, wait_exponential, \
 import requests.exceptions
 
 import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
 
 from openalex_taxicab.deadline import MIN_CALL_SECONDS, ZYTE_TIMEOUT, DeadlineExceeded, bounded_timeout, time_left
 from openalex_taxicab import fixed_address, page_class, zyte_key
@@ -767,6 +769,192 @@ def _fetch_from_fixed_address(url, verify):
     )
 
 
+# oxjob #2784: the Zyte API gives up on a response body over ~10 MB: after ~14-45 s it answers 520 "Website Ban", so
+# big PDFs (theses, books, reports) never stored and their works got no PDF link. Zyte passes a Range header through
+# and returns the site's 206, so after such a 520 on a file URL, a file the site serves as a PDF over the limit is
+# fetched in byte ranges under it and joined.
+RANGE_CHUNK_BYTES = 9_500_000
+# The first range is small: it checks the file (206, PDF bytes, total size, validators) in ~1 s before the big ones.
+RANGE_PROBE_BYTES = 65_536
+# 100 MB: in a 1,500-URL sample of failed PDF fetches (1 Dec 2026) the big ones were median 21 MB, p90 75 MB, 12 of
+# 249 over 100 MB. openalex-grobid parses up to 150 MB; raise this toward that with the task's memory.
+RANGE_MAX_PDF_BYTES = 100 * 1000 * 1000
+RANGE_PARALLEL = 4
+# shortcut: one byte budget per gunicorn process for big PDFs in flight, held until the fetch's worker threads exit. A
+# fetch holds ~2x its size at the join (the ranges and the joined copy) and a task has 3 GB for 4 processes (average
+# ~40% used, peaks ~90%); big PDFs are ~100 an hour across ~200 processes, so two in one task at once is rare.
+# Upgrade path past that: assemble on disk or upload S3 multipart parts as they arrive.
+RANGE_INFLIGHT_BYTES = RANGE_MAX_PDF_BYTES
+# Don't start without time for a HEAD and the ranges; stop fetching ranges this long before the request budget ends,
+# so the harvest can still store the file before the load balancer hangs up.
+RANGE_MIN_SECONDS = 12.0
+RANGE_STORE_SECONDS = 5.0
+_FILE_URL_RE = re.compile(r"\.pdf\b|/pdf\b|download|bitstream|/files?/|/content\b|viewcontent\.cgi|[?&]sequence=",
+                          re.IGNORECASE)
+_PDF_MEDIA_TYPES = ("application/octet-stream", "binary/octet-stream", "application/download",
+                    "application/x-download", "application/force-download")
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$", re.IGNORECASE)
+_range_budget_lock = threading.Lock()
+_range_bytes_in_flight = 0
+
+
+@dataclass
+class _Range:
+    body: bytes
+    total: int
+    url: str
+    validators: tuple  # (ETag, Last-Modified): every range of one file must carry the same
+
+
+def _zyte_headers(data):
+    return {(h.get("name") or "").lower(): (h.get("value") or "").strip() for h in data.get("httpResponseHeaders") or []}
+
+
+def _may_be_big_file(url, zyte_params):
+    """A plain body fetch of a file URL: browser renders, cookie sessions and page actions keep their 520."""
+    return (bool(zyte_params.get("httpResponseBody")) and not zyte_params.get("browserHtml")
+            and not zyte_params.get("actions") and not zyte_params.get("requestCookies")
+            and not _needs_cookie_fetch(url) and bool(_FILE_URL_RE.search(url)))
+
+
+def _reserve_range_bytes(n, url):
+    global _range_bytes_in_flight
+    with _range_budget_lock:
+        if _range_bytes_in_flight + n > RANGE_INFLIGHT_BYTES:
+            logger.info(f"Not fetching {url} in ranges now: {_range_bytes_in_flight} bytes of big PDFs in flight")
+            return False
+        _range_bytes_in_flight += n
+        return True
+
+
+def _release_range_bytes(n):
+    global _range_bytes_in_flight
+    with _range_budget_lock:
+        _range_bytes_in_flight -= n
+
+
+def _release_after(pool, n):
+    """Free n bytes of the budget once the pool's worker threads have exited (a range already running keeps reading)."""
+    pool.shutdown(wait=True)
+    _release_range_bytes(n)
+
+
+def _seconds_to(stop_at):
+    return None if stop_at is None else stop_at - time()
+
+
+def _fetch_range(url, start, end, key, stop_at, stop=None):
+    """Bytes start..end (inclusive) of url through the Zyte API, or None unless the site answered 206 with exactly
+    those bytes. Runs in worker threads, so the key and the deadline come in as arguments."""
+    if stop is not None and stop.is_set():
+        return None
+    data = requests.post(
+        "https://api.zyte.com/v1/extract", auth=(key, ""), timeout=bounded_timeout((10, 60), _seconds_to(stop_at)),
+        json={"url": url, "httpResponseBody": True, "httpResponseHeaders": True,
+              "customHttpRequestHeaders": [{"name": "Range", "value": f"bytes={start}-{end}"}]},
+    ).json()
+    if data.get("statusCode") != 206:
+        logger.info(f"Range {start}-{end} of {url}: Zyte {data.get('status') or data.get('statusCode')}, not 206")
+        return None
+    headers = _zyte_headers(data)
+    match = _CONTENT_RANGE_RE.match(headers.get("content-range", ""))
+    body = a2b_base64(data.pop("httpResponseBody", None) or "")  # decodes the str in place: no second copy
+    if not match or (int(match.group(1)), int(match.group(2))) != (start, end) or len(body) != end - start + 1:
+        logger.info(f"Range {start}-{end} of {url}: got {headers.get('content-range')!r}, {len(body)} bytes")
+        return None
+    return _Range(body, int(match.group(3)), data.get("url") or url,
+                  (headers.get("etag"), headers.get("last-modified")))
+
+
+def _head_allows_ranges(url, key, stop_at):
+    """HEAD through Zyte: a cheap ban filter (a banned site answers 520 in ~1 s) and, when the site gives a size and a
+    type, a filter on those. A HEAD without a size passes: the first range decides."""
+    head = requests.post("https://api.zyte.com/v1/extract", auth=(key, ""),
+                         timeout=bounded_timeout((10, 20), _seconds_to(stop_at)),
+                         json={"url": url, "httpRequestMethod": "HEAD", "httpResponseHeaders": True}).json()
+    headers = _zyte_headers(head)
+    media_type = headers.get("content-type", "").split(";")[0].strip().lower()
+    length = headers.get("content-length", "")
+    size = int(length) if length.isascii() and length.isdigit() else None
+    is_pdf_type = "pdf" in media_type or media_type in _PDF_MEDIA_TYPES
+    ok = (head.get("statusCode") == 200 and headers.get("accept-ranges", "").lower() != "none"
+          and (size is None or (is_pdf_type and RANGE_CHUNK_BYTES < size <= RANGE_MAX_PDF_BYTES)))
+    if not ok:
+        logger.info(f"Not a big PDF at {url}: HEAD {head.get('statusCode') or head.get('status')} {media_type!r} {size}")
+    return ok
+
+
+def _fetch_big_pdf_in_ranges(url):
+    """The PDF at url, fetched in byte ranges through the Zyte API, or None to keep the answer we had.
+
+    HEAD first (see _head_allows_ranges), then a small first range alone: it must be a 206 that starts like a PDF and
+    names a total over RANGE_CHUNK_BYTES and at most RANGE_MAX_PDF_BYTES. Only then the rest, in RANGE_CHUNK_BYTES
+    ranges, RANGE_PARALLEL at a time; the first bad one stops the rest. Every range must be a 206 with exactly the
+    bytes asked for, the same total and the same ETag / Last-Modified as the first, and must not repeat the file's
+    opening bytes.
+    """
+    left = time_left()
+    if left is not None and left < RANGE_MIN_SECONDS:
+        return None
+    stop_at = None if left is None else time() + left - RANGE_STORE_SECONDS
+    key = zyte_key.current()
+    started = time()
+    reserved, pool = 0, None
+    try:
+        if not _head_allows_ranges(url, key, stop_at):
+            return None
+        first = _fetch_range(url, 0, RANGE_PROBE_BYTES - 1, key, stop_at)
+        if first is None or not has_pdf_magic(first.body):
+            return None
+        total = first.total
+        if not RANGE_CHUNK_BYTES < total <= RANGE_MAX_PDF_BYTES:
+            logger.info(f"Not fetching {url} in ranges: {total} bytes")
+            return None
+        if not _reserve_range_bytes(total, url):
+            return None
+        reserved = total
+
+        spans = [(start, min(start + RANGE_CHUNK_BYTES, total) - 1)
+                 for start in range(RANGE_PROBE_BYTES, total, RANGE_CHUNK_BYTES)]
+        stop = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=min(RANGE_PARALLEL, len(spans)))
+        futures = [pool.submit(_fetch_range, url, start, end, key, stop_at, stop) for start, end in spans]
+        try:
+            for future in as_completed(futures, timeout=None if stop_at is None else max(stop_at - time(), 0)):
+                part = future.result()
+                if (part is None or part.total != total or part.validators != first.validators
+                        or part.body[:64] == first.body[:64]):
+                    if part is not None:
+                        logger.info(f"A range of {url} doesn't match the first: {part.total} bytes, "
+                                    f"{part.validators} vs {first.validators}")
+                    stop.set()
+                    return None
+        except FuturesTimeout:
+            logger.info(f"Ran out of time fetching {url} in {len(spans) + 1} ranges")
+            stop.set()
+            return None
+        content = b"".join([first.body] + [future.result().body for future in futures])
+        if len(content) != total:
+            return None
+        logger.info(f"Fetched {url} in {len(spans) + 1} ranges: {total} bytes in {elapsed(started, 1)} s")
+        return ResponseObject(
+            content=content,
+            headers=[{"name": "Content-Type", "value": "application/pdf"},
+                     {"name": "Content-Length", "value": str(total)}],
+            status_code=200,
+            url=first.url,
+        )
+    except (requests.exceptions.RequestException, ValueError, DeadlineExceeded) as e:
+        logger.info(f"Fetching {url} in ranges failed: {e}")
+        return None
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+            threading.Thread(target=_release_after, args=(pool, reserved), daemon=True).start()
+        elif reserved:
+            _release_range_bytes(reserved)
+
+
 @retry(stop=stop_any(stop_after_attempt(2), too_little_time_to_retry),
        wait=wait_exponential(multiplier=1, min=4, max=10),
        retry=retry_if_result(is_retry_status),
@@ -1192,6 +1380,11 @@ def http_get(url,
 
             return r
         else:
+            # oxjob #2784: Zyte's 520 is also its answer to a body over ~10 MB; a big PDF is fetched in byte ranges
+            if bad_status_code == 520 and _may_be_big_file(url, zyte_params):
+                big_pdf = _fetch_big_pdf_in_ranges(url)
+                if big_pdf is not None:
+                    return big_pdf
             # Create a response for error cases
             r = ResponseObject(
                 content='',

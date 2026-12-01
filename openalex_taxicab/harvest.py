@@ -436,7 +436,9 @@ class Harvester:
         deadline.start(started_at)
         try:
             response = http_get(url, ask_slowly=True, doi=doi, force_direct=(fetch_mode == 'direct'))
-            if fetch_mode != 'direct' and page_class.is_fastly_challenge(response.content):
+            # a PDF is never a challenge page; decoding a big one as text would cost ~its size in memory (#2784)
+            if (fetch_mode != 'direct' and not has_pdf_magic(response.content)
+                    and page_class.is_fastly_challenge(response.content)):
                 response = self._direct_past_fastly(url, doi, response)
         except tenacity.RetryError as e:
             # get status code from the last failed attempt

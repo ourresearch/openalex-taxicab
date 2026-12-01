@@ -45,9 +45,12 @@ def time_left():
     return None if deadline is None else deadline - time()
 
 
-def bounded_timeout(timeout):
-    """A requests `timeout` (seconds, (connect, read) or None) shrunk to fit the time left."""
-    left = time_left()
+def bounded_timeout(timeout, left=None):
+    """A requests `timeout` (seconds, (connect, read) or None) shrunk to fit the time left.
+
+    left: seconds left, for a thread that doesn't hold the request's deadline (a worker thread); default this
+    thread's own budget."""
+    left = time_left() if left is None else left
     if left is None:
         return timeout
     if left < MIN_CALL_SECONDS:
