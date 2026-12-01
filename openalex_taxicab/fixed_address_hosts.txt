@@ -332,3 +332,8 @@ revistes.eapc.gencat.cat
 # 44.208.99.237 and Zyte a Cloudflare challenge (37% of 15,417 TaxiCab fetches stored in the 30 days to 30 Nov). Listed
 # so its pages come through the day it allows us.
 durham-repository.worktribe.com
+
+# Asked on 1 Dec 2026 (oxjob #2207, on #2381's path): HKU Scholars Hub shows everyone a Cloudflare managed challenge
+# (record pages, files and its OAI-PMH feed; 403 cf-mitigated from 44.208.99.237 on 1 Dec; feed frozen since 5 Jan
+# 2026, about 167K HKU copies read closed). Listed so its pages come through the day it allows us.
+hub.hku.hk
