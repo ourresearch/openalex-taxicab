@@ -1052,7 +1052,7 @@ def http_get(url,
         # and the plain body strategies on the same DOIs (12/13 vs 5/13), so it
         # leads; the old strategies stay on as a fallback.
         if use_recipes and _looks_like_direct_pdf_url(url) and _is_wiley_browser_pdf_url(url):
-            return _without_zyte_wiley_account(_fetch_wiley_pdf, url)
+            return _fetch_wiley_pdf(url)
 
         # For hosts that gate direct PDF URLs with Cloudflare-style fingerprint
         # checks, fetch via the DOI landing page within a shared Zyte session.
@@ -1061,7 +1061,7 @@ def http_get(url,
             return _fetch_via_landing_page(url, doi)
 
         if use_recipes and _is_wiley_pdfdirect_url(url):
-            return _without_zyte_wiley_account(_fetch_wiley_pdfdirect, url)
+            return _fetch_wiley_pdfdirect(url)
 
         if use_recipes and _is_iop_article_pdf_url(url):
             return _fetch_iop_article_pdf(url, connect_timeout, read_timeout)
@@ -2386,6 +2386,24 @@ _WILEY_MIN_PDF_BYTES = 20_000
 # deliberately absent -- see the retry note in _fetch_wiley_browser_pdf.
 _WILEY_TERMINAL_STATUSES = {404, 410}
 
+# The article page's own access label (oxjob #1291). It reads the same from a subscriber's address and a plain one, so
+# TaxiCab can keep a copy Wiley stamped with a subscriber's name when the article is free anyway.
+WILEY_ACCESS_HEADER = "X-Taxicab-Wiley-Access"
+_WILEY_ACCESS_RE = re.compile(r'class="doi-access">([^<]+)<')
+_WILEY_FREE_ACCESS_RE = re.compile(r"free access|open access|free to read", re.I)
+
+
+def _wiley_page_access(html):
+    """The article page's access label ("" when it has none), or None when this isn't an article page."""
+    if 'name="citation_doi"' not in html:
+        return None
+    label = _WILEY_ACCESS_RE.search(html)
+    return label.group(1).strip() if label else ""
+
+
+def _wiley_access_headers(access):
+    return [] if access is None else [{"name": WILEY_ACCESS_HEADER, "value": access}]
+
 
 def _is_complete_pdf(content):
     """Header AND trailer AND a floor no real article PDF falls under."""
@@ -2458,6 +2476,7 @@ def _fetch_wiley_browser_pdf(url, attempts=3, timeout=180):
     }
 
     last_status = 520
+    access = None
     for attempt in range(1, attempts + 1):
         logger.info(f"Wiley browser-exfil fetch attempt {attempt}/{attempts}: {article_url}")
         try:
@@ -2475,7 +2494,9 @@ def _fetch_wiley_browser_pdf(url, attempts=3, timeout=180):
             _wiley_backoff(attempt, attempts)
             continue
 
-        match = _WILEY_EXFIL_DIV_RE.search(response.json().get("browserHtml", "") or "")
+        html = response.json().get("browserHtml", "") or ""
+        access = _wiley_page_access(html) if access is None else access
+        match = _WILEY_EXFIL_DIV_RE.search(html)
         if not match:
             logger.warning(f"Wiley browser-exfil div missing (render failed): {article_url}")
             _wiley_backoff(attempt, attempts)
@@ -2492,7 +2513,7 @@ def _fetch_wiley_browser_pdf(url, attempts=3, timeout=180):
             status_code = int(status_match.group(1)) if status_match else 0
             if status_code in _WILEY_TERMINAL_STATUSES:
                 logger.info(f"Wiley browser-exfil no PDF ({attrs.strip()}): {article_url}")
-                return ResponseObject(content=b"", headers=[],
+                return ResponseObject(content=b"", headers=_wiley_access_headers(access),
                                       status_code=status_code, url=url)
             last_status = status_code or last_status
             logger.warning(f"Wiley browser-exfil no PDF, retrying ({attrs.strip()}): {article_url}")
@@ -2509,22 +2530,9 @@ def _fetch_wiley_browser_pdf(url, attempts=3, timeout=180):
             continue
 
         logger.info(f"Wiley browser-exfil recovered {len(content)} PDF bytes: {article_url}")
-        return ResponseObject(content=content, headers=[], status_code=200, url=url)
+        return ResponseObject(content=content, headers=_wiley_access_headers(access), status_code=200, url=url)
 
-    return ResponseObject(content=b"", headers=[], status_code=last_status, url=url)
-
-
-def _without_zyte_wiley_account(fetch, url):
-    """One retry when Wiley served the PDF as an account some Zyte exits map to; a second such PDF is not kept (oxjob #1291)."""
-    response = fetch(url)
-    if not is_zyte_wiley_account_pdf(response.content):
-        return response
-    logger.warning(f"Wiley served this PDF under a subscriber's licence; asking once more: {url}")
-    response = fetch(url)
-    if not is_zyte_wiley_account_pdf(response.content):
-        return response
-    logger.warning(f"Wiley served the retry under a subscriber's licence too; not keeping it: {url}")
-    return ResponseObject(content=b"", headers=[], status_code=520, url=url)
+    return ResponseObject(content=b"", headers=_wiley_access_headers(access), status_code=last_status, url=url)
 
 
 def _fetch_wiley_pdf(url):
@@ -2536,16 +2544,27 @@ def _fetch_wiley_pdf(url):
     fallback, since there is nothing there for it to find either.
     """
     response = _fetch_wiley_browser_pdf(url)
+    access = response.headers.get(WILEY_ACCESS_HEADER)
     if isinstance(response.content, bytes) and response.content[:5] == b"%PDF-":
-        return response
+        return _unless_subscriber_copy_of_closed_article(response, access, url)
     if response.status_code in _WILEY_TERMINAL_STATUSES:
         return response
 
     logger.info(f"Wiley browser-exfil yielded no PDF; trying body strategies: {url}")
     fallback = _fetch_wiley_pdfdirect(_wiley_pdfdirect_url(url))
     if _is_complete_pdf(fallback.content):
-        return fallback
+        return _unless_subscriber_copy_of_closed_article(fallback, access, url)
     return response
+
+
+def _unless_subscriber_copy_of_closed_article(response, access, url):
+    """No file when Wiley stamped the PDF with an account some Zyte exits map to and the article page TaxiCab rendered
+    shows no free label: that copy came through a subscriber's licence (oxjob #1291). Everything else is kept, including
+    a stamped copy of a free article and any copy when no article page was seen."""
+    if access is None or _WILEY_FREE_ACCESS_RE.search(access) or not is_zyte_wiley_account_pdf(response.content):
+        return response
+    logger.warning(f"Wiley served a closed article's PDF under a subscriber's licence; not keeping it: {url}")
+    return ResponseObject(content=b"", headers=[], status_code=520, url=url)
 
 
 def _wiley_pdfdirect_url(url):

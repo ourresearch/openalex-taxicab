@@ -6,7 +6,7 @@ import hashlib
 import os
 import re
 from typing import Optional
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import boto3
 import botocore.exceptions
@@ -17,14 +17,9 @@ import tenacity
 from . import deadline, page_class, zyte_key
 from .http_cache import http_get
 from .log import _make_logger
-from .util import guess_mime_type, has_pdf_magic, is_zyte_wiley_account_pdf
+from .util import guess_mime_type, has_pdf_magic
 
 logger = _make_logger()
-
-
-def _on_wiley(*urls):
-    hosts = [(urlsplit(u or '').hostname or '').lower() for u in urls]
-    return any(h == 'wiley.com' or h.endswith('.wiley.com') for h in hosts)
 
 
 class Harvester:
@@ -470,11 +465,6 @@ class Harvester:
         # Skip invalid PDFs
         if content_type == 'pdf' and not self._is_valid_pdf(content):
             raise ValueError(f"Invalid PDF content from {url}")
-
-        # A PDF Wiley's site served us as one of the subscribers some Zyte exits map to (oxjob #1291). Wiley's site only:
-        # a repository's copy of such a file is an author's deposit.
-        if content_type == 'pdf' and _on_wiley(url, resolved_url) and is_zyte_wiley_account_pdf(content):
-            raise ValueError(f"Wiley PDF served under a subscriber's licence from {url}")
 
         # skip if not valid content type
         if not content_type or ('html' not in content_type and 'pdf' not in content_type):

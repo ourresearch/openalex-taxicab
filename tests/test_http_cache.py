@@ -155,33 +155,58 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.content, b"")
 
-    def test_wiley_pdf_stamped_by_a_zyte_account_gets_one_retry(self):
-        """A PDF stamped 'by <one of the Zyte accounts>' is asked for once more; a second one is not kept (oxjob #1291)."""
+    def test_wiley_subscriber_copy_dropped_only_when_the_article_page_shows_no_free_label(self):
+        """A PDF Wiley stamped 'by <one of the Zyte accounts>' is dropped only when the article page TaxiCab rendered
+        has no Free/Open Access label; free articles, unstamped files and fetches with no page seen are kept (#1291)."""
         import zlib
-        from openalex_taxicab.http_cache import _without_zyte_wiley_account
+        from openalex_taxicab import http_cache
+
+        url = "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1111/ssqu.70219"
 
         def pdf(stamp):
             body = zlib.compress(b"BT (" + stamp + b") Tj ET")
-            return ResponseObject(content=b"%PDF-1.7\nstream\n" + body + b"\nendstream\n%%EOF", headers=[],
-                                  status_code=200, url=url)
+            return b"%PDF-1.7\nstream\n" + body + b"\nendstream\n" + b"x" * 30_000 + b"\n%%EOF"
 
-        url = "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1111/ssqu.70219"
         licensed = pdf(b"Downloaded from https://onlinelibrary.wiley.com/doi/10.1111/ssqu.70219 by Mount Vernon "
                        b"Nazarene University, Wiley Online Library on [25/11/2026]")
         anonymous = pdf(b"Downloaded from https://onlinelibrary.wiley.com/doi/10.1111/ssqu.70219, Wiley Online "
                         b"Library on [01/12/2026]")
 
-        answers = [licensed, anonymous]
-        response = _without_zyte_wiley_account(lambda u: answers.pop(0), url)
-        self.assertIs(response, anonymous)
+        def run(access, body):
+            headers = [] if access is None else [{"name": http_cache.WILEY_ACCESS_HEADER, "value": access}]
+            browser = ResponseObject(content=b"", headers=headers, status_code=403, url=url)
+            fallback = ResponseObject(content=body, headers=[], status_code=200, url=url)
+            with patch.object(http_cache, "_fetch_wiley_browser_pdf", return_value=browser), \
+                    patch.object(http_cache, "_fetch_wiley_pdfdirect", return_value=fallback):
+                return http_cache._fetch_wiley_pdf(url).content
 
-        answers = [licensed, licensed, anonymous]
-        response = _without_zyte_wiley_account(lambda u: answers.pop(0), url)
-        self.assertEqual(response.content, b"")
-        self.assertEqual(len(answers), 1)  # exactly one retry
+        self.assertEqual(run("", licensed), b"")                     # closed article, subscriber's copy: dropped
+        self.assertEqual(run("Full Access", licensed), b"")          # a subscriber's view of a closed article
+        self.assertEqual(run("Free Access", licensed), licensed)     # free article: kept as before
+        self.assertEqual(run("Open access", licensed), licensed)
+        self.assertEqual(run(None, licensed), licensed)              # no article page seen: kept as before
+        self.assertEqual(run("", anonymous), anonymous)              # not stamped: kept
 
-        answers = [anonymous]
-        self.assertIs(_without_zyte_wiley_account(lambda u: answers.pop(0), url), anonymous)
+    def test_wiley_browser_route_reports_the_article_pages_access_label(self):
+        """The label comes from the page the exfil already renders; a page that isn't the article reports nothing."""
+        from openalex_taxicab import http_cache
+        pdf_url = "https://onlinelibrary.wiley.com/doi/pdfdirect/10.1111/ssqu.70219"
+        page = ('<html><head><meta name="citation_doi" content="10.1111/ssqu.70219"></head><body>'
+                '<div class="doi-access">Free Access</div>'
+                '<div id="__pdfout" data-status="403" data-ct="text/html"></div></body></html>')
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {"browserHtml": page}
+
+        with patch("openalex_taxicab.http_cache.requests.post", return_value=FakeResponse()), \
+                patch("openalex_taxicab.http_cache.sleep"):
+            response = http_cache._fetch_wiley_browser_pdf(pdf_url)
+        self.assertEqual(response.headers.get(http_cache.WILEY_ACCESS_HEADER), "Free Access")
+        self.assertIsNone(http_cache._wiley_page_access("<html>Just a moment...</html>"))
+        self.assertEqual(http_cache._wiley_page_access('<meta name="citation_doi" content="x">'), "")
 
     def test_wiley_browser_exfil_rejects_truncated_pdf(self):
         """PDF-looking but incomplete bytes must never be stored as a PDF."""
