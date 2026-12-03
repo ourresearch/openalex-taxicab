@@ -1153,7 +1153,7 @@ def http_get(url,
                     status_code=direct_resp.status_code,
                     url=direct_resp.url,
                 )
-                if not isinstance(r.content, bytes) or not r.content.startswith(b'%PDF-'):
+                if not isinstance(r.content, bytes) or not has_pdf_magic(r.content):
                     try:
                         r.content = r.content.decode('utf-8', 'ignore') if isinstance(r.content, bytes) else r.content
                     except (UnicodeDecodeError, AttributeError):
@@ -1323,7 +1323,9 @@ def http_get(url,
             # Check if content is PDF by signature first (most reliable)
             is_pdf = False
             if isinstance(r.content, bytes) and len(r.content) > 4:
-                is_pdf = r.content.startswith(b'%PDF-')
+                # oxjob #2531: a PDF may start with a byte-order mark or whitespace (Zenodo serves such files as
+                # octet-stream); decoding one to text broke its hash (Sentry HARVESTER-C) and the stored file
+                is_pdf = has_pdf_magic(r.content)
 
             # Also check Content-Type header as backup
             if not is_pdf:
@@ -1828,7 +1830,7 @@ def _fetch_via_landing_page(direct_pdf_url, doi):
         )
 
     body = b64decode(step2.get("httpResponseBody", "")) if step2.get("httpResponseBody") else b''
-    is_pdf = body[:5] == b"%PDF-"
+    is_pdf = has_pdf_magic(body)
     content = body if is_pdf else body.decode('utf-8', 'ignore')
 
     return ResponseObject(
