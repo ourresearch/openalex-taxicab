@@ -337,3 +337,9 @@ durham-repository.worktribe.com
 # (record pages, files and its OAI-PMH feed; 403 cf-mitigated from 44.208.99.237 on 1 Dec; feed frozen since 5 Jan
 # 2026, about 167K HKU copies read closed). Listed so its pages come through the day it allows us.
 hub.hku.hk
+
+# Asked on 17 Nov 2026 (oxjob #2381): DR-NTU (Nanyang Technological University) showed every bot an AWS WAF check on
+# record pages and files (TaxiCab: 500 on every DR-NTU fetch, 0 stored since 25 Nov). It allowlisted 44.208.99.237 on
+# 2 Dec, and its record page has read from that address since 1 Dec. Its links are hdl.handle.net/10356/ and /10220/
+# handles, which count once they land here.
+dr.ntu.edu.sg
