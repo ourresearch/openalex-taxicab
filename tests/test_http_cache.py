@@ -1995,3 +1995,88 @@ class MetaRefreshStubTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DSpace7FileLinkTests(unittest.TestCase):
+    """A DSpace 7 file link (/bitstreams/<uuid>/download) is an app route; the file is the REST address (oxjob #3217)."""
+
+    UUID = "96776e7d-e6d0-4d6f-8a2a-c52065c71c58"
+    LINK = f"https://repository.arizona.edu/bitstreams/{UUID}/download"
+    REST = f"https://repository.arizona.edu/server/api/core/bitstreams/{UUID}/content"
+    PDF = b"%PDF-1.4\n" + b"x" * 2000 + b"\n%%EOF"
+
+    @staticmethod
+    def _zyte(status, body, url, ctype):
+        return {"statusCode": status, "url": url, "httpResponseBody": base64.b64encode(body).decode(),
+                "httpResponseHeaders": [{"name": "Content-Type", "value": ctype}]}
+
+    def test_content_url(self):
+        from openalex_taxicab.http_cache import dspace7_content_url
+        self.assertEqual(dspace7_content_url(self.LINK), self.REST)
+        self.assertEqual(dspace7_content_url(self.LINK + "?isAllowed=y"), self.REST)
+        self.assertEqual(dspace7_content_url(f"https://host.edu/entities/publication/x/bitstreams/{self.UUID}/download"),
+                         f"https://host.edu/server/api/core/bitstreams/{self.UUID}/content")
+        self.assertIsNone(dspace7_content_url(f"http://localhost:4000/bitstreams/{self.UUID}/download"))
+        self.assertIsNone(dspace7_content_url(self.REST))
+        self.assertIsNone(dspace7_content_url("https://host.edu/bitstream/handle/10150/643195/x.pdf"))
+        self.assertIsNone(dspace7_content_url(None))
+
+    def test_link_takes_the_pdf_from_the_rest_address(self):
+        calls = []
+
+        def fake_zyte(url, params=None):
+            calls.append(url)
+            if url == self.REST:
+                return self._zyte(200, self.PDF, self.REST, "application/pdf")
+            return self._zyte(500, b"<html><ds-app>app page</ds-app></html>", url, "text/html")
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_zyte):
+            response = http_get(self.LINK)
+
+        self.assertEqual(calls, [self.REST])
+        self.assertEqual(response.url, self.REST)
+        self.assertTrue(response.content.startswith(b"%PDF-"))
+
+    def test_no_pdf_at_the_rest_address_falls_back_to_the_link(self):
+        calls = []
+
+        def fake_zyte(url, params=None):
+            calls.append(url)
+            if url == self.REST:
+                return self._zyte(401, b'{"status":401}', self.REST, "application/json")
+            return self._zyte(200, self.PDF, url, "application/pdf")
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_zyte):
+            response = http_get(self.LINK)
+
+        self.assertEqual(calls, [self.REST, self.LINK])
+        self.assertEqual(response.url, self.LINK)
+        self.assertTrue(response.content.startswith(b"%PDF-"))
+
+    def test_a_failing_rest_address_falls_back_to_the_link(self):
+        import requests
+        calls = []
+
+        def fake_zyte(url, params=None):
+            calls.append(url)
+            if url == self.REST:
+                raise requests.exceptions.ConnectionError("refused")
+            return self._zyte(200, b"<html>record</html>", url, "text/html")
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_zyte):
+            response = http_get(self.LINK)
+
+        self.assertEqual((calls[0], calls[-1]), (self.REST, self.LINK))
+        self.assertIn("record", response.content)
+
+    def test_other_urls_never_ask_the_rest_api(self):
+        calls = []
+
+        def fake_zyte(url, params=None):
+            calls.append(url)
+            return self._zyte(200, b"<html>page</html>", url, "text/html")
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_zyte):
+            http_get("https://repository.arizona.edu/items/02e0f211-48f8-44a5-90a9-3ea0fcaaeeb4")
+
+        self.assertEqual(calls, ["https://repository.arizona.edu/items/02e0f211-48f8-44a5-90a9-3ea0fcaaeeb4"])

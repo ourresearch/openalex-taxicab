@@ -539,6 +539,26 @@ def meta_refresh_redirect(r):
     return target
 
 
+_DSPACE7_FILE_LINK = re.compile(
+    r'^(https?://[^/?#]+)/(?:[^?#]*/)?bitstreams/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+    r'/download/?(?:[?#].*)?$', re.IGNORECASE)
+
+
+def dspace7_content_url(url):
+    """The REST address of a DSpace 7 file whose link is the app route /bitstreams/<uuid>/download, else None.
+
+    oxjob #3217: the app route serves a browser, but many sites answer a fetcher with the app's HTML (an empty
+    shell, or a server-rendered page, sometimes as a 500), so the file is never stored and the record stays closed.
+    The file itself is <server>/api/core/bitstreams/<uuid>/content, and /server is DSpace 7's default server path.
+    Probe of 129 DSpace 7 hosts whose download links were stored as HTML (10 Dec 2026): 45 served the PDF at the REST
+    address; the others answered 401 (a restricted file), a wall, or 404 (server elsewhere), and keep the app link.
+    A link a server-rendered page left on its own address (localhost) has no REST address to ask."""
+    m = _DSPACE7_FILE_LINK.match(url or '')
+    if not m or re.match(r'https?://(?:localhost|127\.0\.0\.1)(?::\d+)?$', m.group(1), re.IGNORECASE):
+        return None
+    return f"{m.group(1)}/server/api/core/bitstreams/{m.group(2).lower()}/content"
+
+
 def _is_empty_dspace7_shell(content):
     """DSpace 7 without server-side rendering returns a bare Angular SPA shell (`<ds-app></ds-app>`) with no
     metadata. Some DSpace 7 instances use Angular Universal (SSR) and include full content; only the empty
@@ -1094,6 +1114,26 @@ def http_get(url,
         _ssrn_id = _ssrn_abstract_id(url, doi) if use_recipes else None
         if _ssrn_id:
             return _fetch_ssrn_pdf(_ssrn_id, connect_timeout, read_timeout)
+
+        # oxjob #3217: a DSpace 7 file link is an app route; ask the repository's REST API for the file first, by the
+        # same route as the link (a direct retry stays direct). Anything but a PDF falls back to the link, as before.
+        dspace7_url = dspace7_content_url(url) if not attempt_n else None
+        if dspace7_url:
+            try:
+                # one try: a restricted file answers 401, which through Zyte reads as a retryable 500
+                rest = http_get.retry_with(stop=stop_after_attempt(1))(
+                    dspace7_url, headers=headers, read_timeout=read_timeout, connect_timeout=connect_timeout,
+                    publisher=publisher, session_id=session_id, ask_slowly=ask_slowly, verify=verify, cookies=cookies,
+                    force_direct=force_direct, follow_meta_refresh=False)
+            except (tenacity.RetryError, requests.exceptions.RequestException) as e:
+                logger.info(f"DSpace 7 REST address {dspace7_url} failed ({type(e).__name__}); fetching {url}")
+                rest = None
+            if (rest is not None and rest.status_code == 200 and isinstance(rest.content, bytes)
+                    and has_pdf_magic(rest.content)):
+                logger.info(f"DSpace 7 file link {url}: PDF from its REST address {dspace7_url}")
+                return rest
+            if rest is not None:
+                logger.info(f"DSpace 7 REST address {dspace7_url} gave {rest.status_code}, no PDF; fetching {url}")
 
         # Check if it's a DOI or Handle URL that needs resolution
         is_doi_url = 'doi.org/' in url
