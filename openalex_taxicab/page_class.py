@@ -74,8 +74,13 @@ SOPHIA_VALIDATION = ('/scripts/acervo/validacao.js', 'estamos validando sua requ
 # zenodo_clear and reloads). ~20K a day stored as record pages from 24 Nov 2026, ~90% of zenodo.org HTML. Both strings,
 # so a record that quotes the script is still a record.
 ZENODO_CHECK = ('<title>Verifying', 'zenodo_clear=')
+# oxjob #1792: Akamai Bot Manager's crypto challenge ("Challenge Validation", ~1.9 KB, a proof-of-work iframe
+# id="sec-cpt-if" provider="crypto"), served on ~12% of MDPI PDF links from 7 Dec 2026 (0-35% by hour) and stored as
+# pages: 1,581 URLs to 10 Dec, 20 of 20 sampled were this page. Both strings, so an article titled "Challenge
+# Validation" is still an article. MDPI's older Akamai page is the bm-verify refresh above.
+AKAMAI_CRYPTO_CHALLENGE = ('<title>Challenge Validation</title>', 'id="sec-cpt-if"')
 # Walls that need every string of a group, for vendors whose single strings could appear on a normal page.
-BOT_WALL_MARKER_GROUPS = [FASTLY_CHALLENGE, SOPHIA_VALIDATION, ZENODO_CHECK]
+BOT_WALL_MARKER_GROUPS = [FASTLY_CHALLENGE, SOPHIA_VALIDATION, ZENODO_CHECK, AKAMAI_CRYPTO_CHALLENGE]
 # Chrome's PDF-viewer wrapper: what a browser render returns when the URL serves a PDF (Elsevier society journals'
 # /article/<PII>/pdf, cell.com's /<journal>/pdf/<PII>.pdf). It is evidence that a PDF was served (#1290 scores it so), so
 # it is stored like any page. 125e840 classed it as a wall by mistake (25 Oct 2026, #1790 EXPLORE § 6). Two variants:

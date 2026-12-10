@@ -58,6 +58,9 @@ PDF_EMBEDDER_VIEWER = ('<!doctype html> <html> <head> <link rel="stylesheet" '
 # 1185806 (29 Nov 2026; its AntiForgeryToken value replaced by TOKEN, line ends and trailing spaces trimmed).
 ZENODO_CHECK = (Path(__file__).parent / "fixtures" / "soft_block" / "zenodo_verifying.html").read_bytes()
 SOPHIA_VALIDATION = (Path(__file__).parent / "fixtures" / "soft_block" / "sophia_validation.html").read_bytes()
+# oxjob #1792: Akamai's crypto challenge as stored for an MDPI PDF link (taxicab_id 29695034-8206-4b32-85ec-8f20dda54cca,
+# 1,881 bytes, 10 Dec 2026; its base64 challenge attribute replaced by a short stand-in)
+AKAMAI_CRYPTO = (Path(__file__).parent / "fixtures" / "soft_block" / "akamai_crypto_challenge.html").read_bytes()
 # Minimal Zenodo and SophiA record pages (shaped like zenodo.org/records/24609143 and biblioteca.sophia.com.br record pages):
 # neither carries the walls' markers
 ZENODO_RECORD = ("<!DOCTYPE html><html lang=\"en\"><head><title>Population-Based Projections of Place of Death | Zenodo"
@@ -177,6 +180,19 @@ class ClassifyTests(unittest.TestCase):
         text = SOPHIA_VALIDATION.decode()
         self.assertEqual(page_class.classify(text.replace("validacao.js", "detalhe.js"), "html", 200), "html")
         self.assertEqual(page_class.classify(text.replace("estamos validando", "obra de"), "html", 200), "html")
+
+    def test_akamai_crypto_challenge_is_a_wall(self):
+        self.assertEqual(page_class.classify(AKAMAI_CRYPTO, "html", 200), "bot_wall")
+        self.assertTrue(Harvester.__new__(Harvester)._check_soft_block(AKAMAI_CRYPTO))
+        # one string alone is not the wall, either way round
+        text = AKAMAI_CRYPTO.decode()
+        for one_string in (text.replace('id="sec-cpt-if"', 'id="main"'),
+                           text.replace("<title>Challenge Validation</title>", "<title>Article</title>")):
+            self.assertEqual(page_class.classify(one_string, "html", 200), "html")
+            self.assertFalse(Harvester.__new__(Harvester)._check_soft_block(one_string.encode()))
+        titled = ARTICLE.replace("Soil carbon in boreal forests | Journal of Soils", "Challenge Validation", 1)
+        self.assertIn("<title>Challenge Validation</title>", titled)
+        self.assertEqual(page_class.classify(titled, "html", 200), "html")
 
     def test_highwire_doi_not_found_is_not_stored(self):
         self.assertEqual(page_class.classify(DOI_NOT_FOUND, "html", 200), "not_found")
@@ -300,6 +316,7 @@ class HarvestTests(unittest.TestCase):
         for name, body, url, kind in (
             ("zenodo", ZENODO_CHECK.decode(), "https://zenodo.org/records/24609143", "bot_wall"),
             ("sophia", SOPHIA_VALIDATION.decode(), "http://repositorio.unicamp.br/Acervo/Detalhe/1185806", "bot_wall"),
+            ("akamai crypto", AKAMAI_CRYPTO.decode(), "https://www.mdpi.com/2073-4425/16/12/1501/pdf", "bot_wall"),
             ("doi not found", DOI_NOT_FOUND, "https://www.biorxiv.org/lookup/doi/10.64898/2026.11.24.768857", "not_found"),
             ("iris login", ARTICLE, "https://iris.uniroma1.it/au/login?service=https%3A%2F%2Firis.uniroma1.it", "login"),
         ):
