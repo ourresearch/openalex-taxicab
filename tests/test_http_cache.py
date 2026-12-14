@@ -1193,6 +1193,39 @@ class ScienceDirectUrlTests(unittest.TestCase):
             with self.subTest(other):
                 self.assertFalse(is_browser_html_url(other))
 
+    def test_http_get_renders_sciengine_and_waits_for_its_address_list(self):
+        # oxjob #3447: SciEngine's byline and author addresses appear only after the Vue app renders
+        captured = {}
+
+        def fake_call_with_zyte_api(url, params=None):
+            captured["params"] = params
+            return {"statusCode": 200, "url": "https://www.sciengine.com/SSV/doi/10.1360/SSV-2026-0307",
+                    "browserHtml": "<html><body><div class=\"address-content\"><ul><li>1. A</li></ul></div></body></html>"}
+
+        for url in ("https://doi.org/10.1360/ssv-2026-0307", "https://doi.org/10.3724/j.slxb.20250358",
+                    "https://www.sciengine.com/SSV/doi/10.1360/SSV-2026-0307"):
+            with self.subTest(url), patch("openalex_taxicab.http_cache.call_with_zyte_api",
+                                          side_effect=fake_call_with_zyte_api):
+                http_get(url)
+                self.assertTrue(captured["params"]["browserHtml"])
+                self.assertEqual(captured["params"]["actions"][0]["selector"]["value"], ".address-content li")
+        self.assertFalse(is_browser_html_url("https://doi.org/10.13600/x"))
+
+    def test_http_get_waits_on_psycnet_for_its_full_text_redirect(self):
+        # oxjob #3447: PsycNET sends a free or open article on to its full text a few seconds after the render
+        captured = {}
+
+        def fake_call_with_zyte_api(url, params=None):
+            captured["params"] = params
+            return {"statusCode": 200, "url": "https://psycnet.apa.org/fulltext/2024-46712-001.html",
+                    "browserHtml": "<html><body><table class=\"articleAuthorAffs\"></table></body></html>"}
+
+        with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_call_with_zyte_api):
+            http_get("https://doi.org/10.1037/pro0000552")
+
+        self.assertTrue(captured["params"]["browserHtml"])
+        self.assertEqual(captured["params"]["actions"], [{"action": "waitForTimeout", "timeout": 8}])
+
     def test_http_get_uses_browser_html_for_asme(self):
         article_url = "https://asmedigitalcollection.asme.org/PVP/proceedings/PVP2007/42878/379/324449"
         captured = {}

@@ -57,6 +57,19 @@ SOPHIA_HOSTS = (
     "biblioteca.slmandic.edu.br",
 )
 
+# oxjob #3447: SciEngine (Science China Press 10.1360, China Science Publishing 10.3724) is a Vue app: the plain render
+# is a 120 KB shell; its byline and numbered author addresses appear a few seconds later (11 of 11 rendered pages with
+# a wait, 14 Dec 2026). These get a browser render that waits for the address list.
+SCIENGINE_URLS = ("sciengine.com", "doi.org/10.1360", "doi.org/10.3724")
+SCIENGINE_ACTIONS = [
+    {"action": "waitForSelector", "timeout": 15,
+     "selector": {"type": "css", "state": "attached", "value": ".address-content li"}},
+]
+# oxjob #3447: PsycNET's record page sends a free or open article on to its full text (an author table with each
+# author's affiliations) a few seconds after the render: 5 of 11 with an 8 s wait, 3 of 11 without (14 Dec 2026)
+PSYCNET_URLS = ("psycnet.apa.org", "doi.org/10.1037")
+PSYCNET_ACTIONS = [{"action": "waitForTimeout", "timeout": 8}]
+
 BROWSER_HTML_URLS = [
     "asmedigitalcollection.asme.org",
     "cghjournal.org",
@@ -80,6 +93,7 @@ BROWSER_HTML_URLS = [
     "pmc.ncbi.nlm.nih.gov",
     "preprints.org",
     *SOPHIA_HOSTS,
+    *SCIENGINE_URLS,
 ]
 # Wait for SophiA's record meta (attached once validation passes, up to 15 s), then 3 s more for the body and its file
 # links (14 KB of head at the meta, 50 KB of page 3 s later).
@@ -1326,6 +1340,10 @@ def http_get(url,
                     {"name": "queryhead1", "value": "true", "domain": "medsciencegroup.us"}]
             elif any(re.search(f"(^|[./])({re.escape(host)})(/|$)", url) for host in SOPHIA_HOSTS):
                 zyte_params["actions"] = SOPHIA_ACTIONS
+            elif _host_matches(url, SCIENGINE_URLS):
+                zyte_params["actions"] = SCIENGINE_ACTIONS
+            elif _host_matches(url, PSYCNET_URLS):
+                zyte_params["actions"] = PSYCNET_ACTIONS
 
         # Make the API call
         # oxjob #2784: on a host of big files, a big PDF is fetched in ranges before a plain GET can spend the budget
