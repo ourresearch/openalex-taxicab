@@ -348,3 +348,11 @@ dr.ntu.edu.sg
 # challenge (403 "Attention Required!" on 5 of 14 file fetches since 3 Dec; its record pages and OAI feed read fine), so
 # two theses read closed. Its IT is allowlisting 44.208.99.237; listed so its files come through the day it allows us.
 harvest.usask.ca
+
+# Listed 17 Dec 2026 (oxjob #2381, from #1789's scoreboard alarm): Scholaris, the shared Canadian repository platform
+# (DSpace; queensu, umontreal, ualberta, uwindsor and other *.scholaris.ca repositories), put Anubis
+# ("Making sure you're not a bot!") in front of every site from ~16:00 UTC 11 Dec, so 10,879 page and file fetches since
+# then got its challenge and 1 stored. Anubis challenges browser User-Agents only: from 44.208.99.237 with the
+# harvester's User-Agent, record pages and files read (17 Dec ~12:45 UTC: queensu 1974/27532, umontreal 1866/47190 via
+# hdl.handle.net, a umontreal PDF). No outreach needed. A wall still falls back to the usual route. Revert: drop the line.
+scholaris.ca
