@@ -343,3 +343,8 @@ hub.hku.hk
 # 2 Dec, and its record page has read from that address since 1 Dec. Its links are hdl.handle.net/10356/ and /10220/
 # handles, which count once they land here.
 dr.ntu.edu.sg
+
+# Asked on 15 Dec 2026 (oxjob #2381): HARVEST (University of Saskatchewan) shows TaxiCab's file fetches a Cloudflare
+# challenge (403 "Attention Required!" on 5 of 14 file fetches since 3 Dec; its record pages and OAI feed read fine), so
+# two theses read closed. Its IT is allowlisting 44.208.99.237; listed so its files come through the day it allows us.
+harvest.usask.ca
