@@ -101,8 +101,15 @@ WALL_REDIRECTS = ('muse.jhu.edu/verify', 'fbi.gov', '/vdesk/hangup.php3')
 # most of them Cineca IRIS restricted files (iris.uniroma1.it's CAS client /au/login, flore.unifi.it's U-Gov SSO; ~10K
 # on 24-26 Nov), Shibboleth IdPs (/idp/profile/SAML2/, 36 hosts), Apereo CAS (/cas/login), SimpleSAMLphp
 # (idp.u-szeged.hu) and Microsoft Entra ID (bristol.ac.uk files).
-_LOGIN_PATH = re.compile(r'/idp/profile/saml2/|/u-gov-sso/login|/simplesaml/module\.php/|/(?:cas|au)/login/?$')
-LOGIN_HOSTS = {'login.microsoftonline.com'}
+_LOGIN_PATH = re.compile(r'/idp/profile/saml2/|/u-gov-sso/login|/simplesaml/module\.php/|/(?:cas|au)/login/?$'
+                         r'|/protocol/openid-connect/')
+LOGIN_HOSTS = {'login.microsoftonline.com', 'ou-identity.open.ac.uk'}
+# oxjob #2381: hosts named login.* or sso.* only sign people in (login.openathens.net, EZproxy's login.*.idm.oclc.org,
+# login.wolterskluwer.com, sso.cirad.fr, sso.uned.es; ~800 stored as pages 28 Nov-19 Dec). The Open University's
+# ou-identity.open.ac.uk is where a staff-only ORO file redirects: ~1,600 stored as pages in that time, and each became
+# its record's newest fetch, so the record's landing page was a sign-in and its PDF link went. Keycloak's
+# /protocol/openid-connect/ (auth.cern.ch) is the same. Not cas.*: cas.uoz.ac.ir is a journal.
+_LOGIN_HOST = re.compile(r'^(?:login|sso)\.')
 # oxjob #2741: HighWire's "DOI Not Found | <journal>" page (bioRxiv, medRxiv, BMJ journals: /lookup/doi/<DOI>), a 200
 # for a DOI the site doesn't know. Fresh bioRxiv DOIs fetched hours after Crossref registers them got it (~300 on
 # 23-27 Nov 2026), and a few days later the same URL is the preprint; it is never the record, so it is not stored.
@@ -170,7 +177,8 @@ def is_login_redirect(resolved_url):
         parts = urlsplit(resolved_url.strip().lower())
     except (AttributeError, ValueError):
         return False
-    return parts.hostname in LOGIN_HOSTS or bool(_LOGIN_PATH.search(parts.path))
+    host = parts.hostname or ''
+    return host in LOGIN_HOSTS or bool(_LOGIN_HOST.match(host)) or bool(_LOGIN_PATH.search(parts.path))
 
 
 def classify(content, content_type, status_code, resolved_url=None):

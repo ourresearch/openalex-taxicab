@@ -213,9 +213,18 @@ class ClassifyTests(unittest.TestCase):
             "https://sso.ut-capitole.fr/cas/login?service=https%3A%2F%2Fpublications.ut-capitole.fr%2Fcgi%2Fcas",
             "https://idp.u-szeged.hu/simplesaml/module.php/core/loginuserpass.php?AuthState=_001d",
             "https://login.microsoftonline.com/00449dde-2c61-47fa-81ef-e0761befef8d/saml2?SAMLRequest=hVJN",
+            "https://ou-identity.open.ac.uk/OU-Identity/authentication/proxy?mode=login&samlContext=eu1_6382&spName=saml-oro-live-shib",
+            "https://ou-identity.open.ac.uk/OU-Identity/authentication/login?samlContext=eu1_6382",
+            "https://login.openathens.net/auth/sunderland.ac.uk/o/128",
+            "https://login.vu-nl.idm.oclc.org/login?qurl=https%3a%2f%2fexample.org",
+            "https://sso.cirad.fr/login?service=https%3A%2F%2Fagritrop.cirad.fr%2F",
+            "https://auth.cern.ch/auth/realms/cern/protocol/openid-connect/auth?client_id=cds",
         ):
             with self.subTest(resolved):
                 self.assertEqual(page_class.classify(ARTICLE, "html", 200, resolved), "login")
+        # the repositories behind those sign-ins serve pages, and a cas.* host can be a journal
+        self.assertEqual(page_class.classify(ARTICLE, "html", 200, "https://oro.open.ac.uk/99857/"), "html")
+        self.assertEqual(page_class.classify(ARTICLE, "html", 200, "https://cas.uoz.ac.ir/article_220709.html"), "html")
         # the record pages those files belong to are pages, and a PDF is a PDF wherever it came from
         self.assertEqual(page_class.classify(ARTICLE, "html", 200, "https://flore.unifi.it/handle/2158/1023456"), "html")
         self.assertEqual(page_class.classify(b"%PDF-1.7", "pdf", 200, "https://iris.uniroma1.it/retrieve/x/a.pdf"), "pdf")
