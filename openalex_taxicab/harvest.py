@@ -17,6 +17,7 @@ import tenacity
 from . import deadline, page_class, zyte_key
 from .http_cache import http_get
 from .log import _make_logger
+from .pdf_end import pdf_end
 from .util import guess_mime_type, has_pdf_magic
 
 logger = _make_logger()
@@ -393,6 +394,20 @@ class Harvester:
             return direct
         return walled
 
+    @staticmethod
+    def _refetch_cut_pdf(url, doi, fetch_mode, cut):
+        """The PDF came without its end (the download stopped early): fetch it once more and keep the new answer if it
+        is a whole PDF (oxjob #981)."""
+        try:
+            again = http_get(url, ask_slowly=True, doi=doi, force_direct=(fetch_mode == 'direct'))
+        except Exception as e:
+            logger.info(f"Second fetch of a cut PDF failed for {url}: {e}")
+            return cut
+        if again.status_code == 200 and has_pdf_magic(again.content) and pdf_end(again.content)[0] != 'cut':
+            logger.info(f"Second fetch got the whole PDF of {url}")
+            return again
+        return cut
+
     def harvest(
             self,
             url: str,
@@ -440,6 +455,9 @@ class Harvester:
             if (fetch_mode != 'direct' and not has_pdf_magic(response.content)
                     and page_class.is_fastly_challenge(response.content)):
                 response = self._direct_past_fastly(url, doi, response)
+            if (response.status_code == 200 and has_pdf_magic(response.content)
+                    and pdf_end(response.content)[0] == 'cut'):
+                response = self._refetch_cut_pdf(url, doi, fetch_mode, response)
         except tenacity.RetryError as e:
             # get status code from the last failed attempt
             last_attempt = e.last_attempt.result()
@@ -465,6 +483,15 @@ class Harvester:
         # Skip invalid PDFs
         if content_type == 'pdf' and not self._is_valid_pdf(content):
             raise ValueError(f"Invalid PDF content from {url}")
+
+        # A PDF cut short is not stored; web junk after a whole PDF's end is cut off (oxjob #981)
+        if content_type == 'pdf' and status_code == 200:
+            kind_of_end, end = pdf_end(content)
+            if kind_of_end == 'cut':
+                raise ValueError(f"Invalid PDF content from {url}: cut short at {len(content)} bytes")
+            if kind_of_end == 'junk':
+                logger.info(f"Cut {len(content) - end} bytes of junk after the PDF's end from {url}")
+                content = content[:end]
 
         # skip if not valid content type
         if not content_type or ('html' not in content_type and 'pdf' not in content_type):
