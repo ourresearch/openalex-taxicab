@@ -1,5 +1,6 @@
 """oxjob #981: junk after a PDF's valid end is cut off, and a PDF that came cut short is fetched once more or not stored."""
 import sys
+import time
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -35,6 +36,18 @@ class PdfEndTests(unittest.TestCase):
 
     def test_offset_a_little_wrong_is_kept(self):
         self.assertEqual(pdf_end(BODY + b"startxref\n3\n%%EOF")[0], "loose")
+
+    def test_later_revision_is_never_cut_off(self):
+        update = b"\n7 0\x00obj\n<< /Type /XRef >>\nendobj\nstartxref\n%d\n%%%%EOF"
+        self.assertEqual(pdf_end(PDF + update % (len(PDF) + 1)), ("whole", len(PDF + update % (len(PDF) + 1))))
+        self.assertEqual(pdf_end(PDF + update % 3), ("loose", None))  # its offset is wrong: keep the whole file
+        self.assertEqual(pdf_end(PDF + update % 3 + PAGE), ("loose", None))
+
+    def test_long_junk_is_scanned_fast(self):
+        for junk in (b"0" * 3_000_000, b"0 0 " * 700_000, b"%%EOF" * 200_000):
+            started = time.perf_counter()
+            self.assertEqual(pdf_end(PDF + b"\n" + junk)[0], "junk")
+            self.assertLess(time.perf_counter() - started, 5)
 
     def test_offsets_count_from_the_header(self):
         self.assertEqual(pdf_end(b"\xef\xbb\xbf" + PDF)[0], "whole")
