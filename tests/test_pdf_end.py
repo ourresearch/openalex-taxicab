@@ -35,7 +35,14 @@ class PdfEndTests(unittest.TestCase):
         self.assertEqual(pdf_end(PDF + b"\n5 0 obj\n<< /Length 9 >>\nstream\nab")[0], "cut")  # an update, cut off
 
     def test_offset_a_little_wrong_is_kept(self):
-        self.assertEqual(pdf_end(BODY + b"startxref\n3\n%%EOF")[0], "loose")
+        near = BODY + b"startxref\n3\n%%EOF"
+        self.assertEqual(pdf_end(near), ("loose", None))
+        self.assertEqual(pdf_end(near + PAGE), ("junk", len(near) + 1))
+
+    def test_only_the_end_marker_was_cut(self):
+        for lost in range(1, 6):
+            self.assertEqual(pdf_end(PDF[:-lost]), ("loose", None))
+        self.assertEqual(pdf_end(PDF[:-len(b"trailer<<>>\nstartxref\n999\n%%EOF")])[0], "cut")
 
     def test_later_revision_is_never_cut_off(self):
         update = b"\n7 0\x00obj\n<< /Type /XRef >>\nendobj\nstartxref\n%d\n%%%%EOF"
@@ -87,13 +94,13 @@ class HarvestPdfEndTests(unittest.TestCase):
         self.assertEqual([b.rstrip() for b in self.stored()], [PDF])
 
     def test_cut_pdf_is_fetched_once_more(self):
-        result, calls = self.harvest(PDF[:-20], PDF)
+        result, calls = self.harvest(PDF[:-40], PDF)
         self.assertTrue(result["id"])
         self.assertEqual(calls, 2)
         self.assertEqual(self.stored(), [PDF])
 
     def test_still_cut_is_not_stored(self):
-        error, calls = self.harvest(PDF[:-20], PDF[:-30])
+        error, calls = self.harvest(PDF[:-40], PDF[:-50])
         self.assertIsInstance(error, ValueError)
         self.assertTrue(str(error).startswith("Invalid PDF content"))  # TaxiCab reads this prefix as "not a block"
         self.assertEqual(calls, 2)
