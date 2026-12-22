@@ -1097,7 +1097,8 @@ def http_get(url,
         if use_recipes and _is_wiley_pdfdirect_url(url):
             return _fetch_wiley_pdfdirect(url)
 
-        if use_recipes and _is_iop_article_pdf_url(url):
+        # Every attempt, not only the first: the usual route below would ask IOP from a subscriber's address (oxjob #1290)
+        if not force_direct and _is_iop_article_pdf_url(url):
             return _fetch_iop_article_pdf(url, connect_timeout, read_timeout)
 
         if use_recipes and _is_acm_pdf_url(url):
@@ -1598,6 +1599,10 @@ def _is_wiley_pdfdirect_url(url):
                for wiley_host in WILEY_PDFDIRECT_HOSTS)
 
 
+# IOP's old PDF links, /0305-4470/16/11/007/pdf/0305-4470_16_11_007.pdf, which redirect to /article/<doi>/pdf
+_IOP_OLD_PDF_PATH_RE = re.compile(r"^/\d{4}-\d{3}[\dx]/.+/pdf/[^/]+\.pdf$")
+
+
 def _is_iop_article_pdf_url(url):
     try:
         split_url = urlsplit(url)
@@ -1605,7 +1610,7 @@ def _is_iop_article_pdf_url(url):
         return False
     host = split_url.netloc.lower()
     path = split_url.path.lower()
-    if not path.startswith("/article/") or not path.endswith("/pdf"):
+    if not (path.startswith("/article/") and path.endswith("/pdf")) and not _IOP_OLD_PDF_PATH_RE.match(path):
         return False
     return any(host == iop_host or host.endswith(f".{iop_host}")
                for iop_host in IOP_ARTICLE_PDF_HOSTS)
@@ -2635,12 +2640,18 @@ def _wiley_pdfdirect_url(url):
 
 
 def _fetch_iop_article_pdf(url, connect_timeout=5, read_timeout=60):
-    """Fetch IOP article PDF URLs as PDF bytes with narrow fallback headers."""
+    """Fetch IOP article PDF URLs as PDF bytes with narrow fallback headers.
+
+    Only from data-center addresses (oxjob #1290): some of Zyte's default addresses are a subscriber's at IOP, which then
+    serves the PDFs of articles it sells, and we called those free to read. Data-center addresses get what any reader
+    gets: the PDF when it is free, else the article page with its offer.
+    """
     zyte_api_url = "https://api.zyte.com/v1/extract"
     zyte_api_key = zyte_key.current()
     last_response = ResponseObject(content=b"", headers=[], status_code=520, url=url)
 
     for strategy_name, params in _wiley_pdfdirect_strategy_params(url):
+        params = params | {"ipType": "datacenter"}
         logger.info(f"IOP article-PDF fetch using {strategy_name}: {url}")
         try:
             response = requests.post(

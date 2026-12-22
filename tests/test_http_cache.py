@@ -795,6 +795,33 @@ class ScienceDirectUrlTests(unittest.TestCase):
         )
         self.assertTrue(response.content.startswith(b"%PDF-"))
 
+    def test_http_get_asks_iop_for_pdfs_from_datacenter_addresses_only(self):
+        # oxjob #1290: IOP takes some default Zyte addresses for a subscriber's and serves PDFs it sells
+        for pdf_url in ("https://iopscience.iop.org/article/10.1088/1361-6439/aecf8c/pdf",
+                        "http://iopscience.iop.org/0305-4470/16/11/007/pdf/0305-4470_16_11_007.pdf"):
+            captured = []
+
+            class FakeResponse:
+                def json(self):
+                    # a server error first, so http_get tries again: the second attempt must keep to the same addresses
+                    if len(captured) <= 3:
+                        return {"statusCode": 503, "url": pdf_url}
+                    return {"statusCode": 200, "url": pdf_url,
+                            "httpResponseBody": base64.b64encode(b"<html>Access this article</html>").decode()}
+
+            def fake_post(*args, **kwargs):
+                captured.append(kwargs["json"])
+                return FakeResponse()
+
+            with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
+                    patch.object(http_get.retry, "sleep"):
+                response = http_get(pdf_url)
+
+            self.assertEqual(len(captured), 6)
+            self.assertEqual({c.get("ipType") for c in captured}, {"datacenter"})
+            self.assertEqual({c["url"] for c in captured}, {pdf_url})
+            self.assertIn(b"Access this article", response.content)
+
     def test_http_get_does_not_iop_route_book_chapter_pdf(self):
         pdf_url = "https://iopscience.iop.org/book/978-1-6817-4465-0/chapter/bk978-1-6817-4465-0ch14/pdf"
         captured = {}
