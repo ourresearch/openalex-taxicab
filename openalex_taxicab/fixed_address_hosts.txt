@@ -356,3 +356,28 @@ harvest.usask.ca
 # harvester's User-Agent, record pages and files read (17 Dec ~12:45 UTC: queensu 1974/27532, umontreal 1866/47190 via
 # hdl.handle.net, a umontreal PDF). No outreach needed. A wall still falls back to the usual route. Revert: drop the line.
 scholaris.ca
+
+# Listed 23 Dec 2026 (oxjob #2381): repositories hosted by TIND. TIND let 44.208.99.237 through on its whole platform on
+# 23 Dec (first seen on AgEcon Search, FIU, Graduate Institute, European XFEL and ArODES, listed above since Nov). Every
+# other address gets AWS WAF's challenge (202, or 403 "awselb"), so all their page and file fetches of the last 60 days
+# were walled. Each one below read from the fixed address with the harvester's User-Agent on 23 Dec ~10:00 UTC, and
+# refused another address at the same time. tind.io covers ntnu, wfp, worldveg and the other *.tind.io sites
+# (iu.tind.io still answers 403, so it keeps the usual route). A restricted file redirects to /account/login, which is
+# classed as a login and not stored. A wall still falls back to the usual route. Revert: drop the lines.
+archives.snhu.edu
+bibliotek.nav.no
+digicoll.lib.berkeley.edu
+digital.lib.fsu.edu
+digitalcollections.gmu.edu
+digitalcollections.ohsu.edu
+digitalgreensboro.org
+digitallibrary.un.org
+edudoc.ch
+institutionalrepository.rvu.edu
+lawcat.berkeley.edu
+oar-rao.bank-banque-canada.ca
+orfeo.belnet.be
+patrinum.ch
+surface.syr.edu
+tind.io
+tind.wipo.int
