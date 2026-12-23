@@ -1121,10 +1121,10 @@ def http_get(url,
 
         _sd_am_pii = _sciencedirect_am_pii(url) if use_recipes else None
         if _sd_am_pii:
-            return _fetch_sciencedirect_am_pdf(_sd_am_pii, connect_timeout, read_timeout)
+            return _fetch_sciencedirect_am_pdf(_sd_am_pii, connect_timeout, read_timeout, doi=doi)
 
         if use_recipes and _is_sciencedirect_pdf_url(url):
-            return _fetch_sciencedirect_pdf(url, connect_timeout, read_timeout)
+            return _fetch_sciencedirect_pdf(url, connect_timeout, read_timeout, doi=doi)
 
         _ssrn_id = _ssrn_abstract_id(url, doi) if use_recipes else None
         if _ssrn_id:
@@ -1914,7 +1914,18 @@ _SCIENCEDIRECT_PAYWALL_MARKERS = (
 )
 
 
-def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60):
+def is_sciencedirect_pdf_recipe_url(url):
+    """True when http_get answers this URL with one of the two ScienceDirect PDF recipes below (2-4 Zyte calls)."""
+    return _is_sciencedirect_pdf_url(url) or _sciencedirect_am_pii(url) is not None
+
+
+def _elsevier_doi_url(doi):
+    """https://doi.org/<doi> for an Elsevier (10.1016) DOI, else None."""
+    bare = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", (doi or "").strip(), flags=re.IGNORECASE)
+    return f"https://doi.org/{bare}" if bare.lower().startswith("10.1016/") else None
+
+
+def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60, doi=None):
     """Fetch a ScienceDirect `/pii/<PII>/pdf` viewer URL as real PDF bytes.
 
     ScienceDirect mints a signed `pdf.sciencedirectassets.com/.../main.pdf`
@@ -1928,6 +1939,12 @@ def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60):
       2. httpResponseBody fetch of the captured signed URL, replaying the
          captured request headers, in the SAME session so the egress IP and
          fingerprint match. This returns `%PDF-` bytes.
+
+    With an Elsevier DOI the session first renders https://doi.org/<doi>, the way a reader arrives. Since 21 Dec 2026
+    pdf.sciencedirectassets.com puts a "Security verification" page before the file, and a fresh session that opens the
+    viewer directly spends 70-100 s on it. 23 Dec, the same 40 open articles at the same time: 18 PDFs this way in a 90 s
+    budget, 2 straight to the viewer in 55 s (oxjob #1712). When the replay gets that page instead of the file (a 200 with
+    HTML), the viewer is asked once more in the same session; a 520 ends the session, so that starts over.
 
     Behaves as an entitlement gate: an entitled (OA / open-archive) article
     fires the main.pdf request and yields bytes; a paywalled article never fires
@@ -1943,103 +1960,122 @@ def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60):
     """
     zyte_api_url = "https://api.zyte.com/v1/extract"
     zyte_api_key = zyte_key.current()
+    read_timeout = max(read_timeout, 100)  # one render can take over 60 s; the harvest's own budget still cuts it
     last_status = 520
+    landing_url = _elsevier_doi_url(doi)
 
     for attempt in range(3):
         session_id = str(uuid.uuid4())
         logger.info(f"ScienceDirect PDF fetch attempt {attempt + 1} session={session_id[:8]}: {url}")
 
-        step1_params = {
-            "url": url,
-            "browserHtml": True,
-            "actions": [{
-                "action": "waitForResponse",
-                "urlMatchingOptions": "contains",
-                "timeout": 15,
-                "onError": "return",
-                "urlPattern": "main.pdf",
-            }],
-            "networkCapture": [{
-                "filterType": "url",
-                "httpResponseBody": True,
-                "matchType": "contains",
-                "value": "main.pdf",
-            }],
-            "session": {"id": session_id},
-        }
-        try:
-            step1_resp = requests.post(
-                zyte_api_url, auth=(zyte_api_key, ''), json=step1_params,
-                verify=False, timeout=bounded_timeout((connect_timeout, read_timeout)),
-            )
-        except requests.exceptions.RequestException as exc:
-            logger.warning(f"ScienceDirect PDF step1 failed: {exc}")
-            continue
-        step1 = step1_resp.json()
-        if step1.get("status"):
-            last_status = step1.get("status") or 520
-            logger.warning(f"ScienceDirect PDF step1 provider status {last_status}")
-            continue
+        if landing_url:
+            landing_params = {"url": landing_url, "browserHtml": True, "javascript": True, "session": {"id": session_id}}
+            try:
+                landing = requests.post(
+                    zyte_api_url, auth=(zyte_api_key, ''), json=landing_params,
+                    verify=False, timeout=bounded_timeout((connect_timeout, read_timeout)),
+                ).json()
+            except requests.exceptions.RequestException as exc:
+                logger.warning(f"ScienceDirect PDF landing step failed: {exc}")
+                continue
+            if landing.get("status"):
+                last_status = landing.get("status") or 520
+                logger.warning(f"ScienceDirect PDF landing step provider status {last_status}")
+                continue
 
-        captures = [c for c in (step1.get("networkCapture") or [])
-                    if "main.pdf" in (c.get("url") or "")]
-        if not captures:
-            html = step1.get("browserHtml", "") or ""
-            if any(marker in html.lower() for marker in _SCIENCEDIRECT_PAYWALL_MARKERS):
-                logger.info(f"ScienceDirect no main.pdf capture + paywall markers; treating as no public PDF: {url}")
-                return ResponseObject(
-                    content=html,
-                    headers=[{"name": "Content-Type", "value": "text/html"}],
-                    status_code=200,
-                    url=step1.get("url", url),
+        for viewer_try in range(2 if landing_url else 1):
+            step1_params = {
+                "url": url,
+                "browserHtml": True,
+                "actions": [{
+                    "action": "waitForResponse",
+                    "urlMatchingOptions": "contains",
+                    "timeout": 15,
+                    "onError": "return",
+                    "urlPattern": "main.pdf",
+                }],
+                "networkCapture": [{
+                    "filterType": "url",
+                    "httpResponseBody": True,
+                    "matchType": "contains",
+                    "value": "main.pdf",
+                }],
+                "session": {"id": session_id},
+            }
+            try:
+                step1_resp = requests.post(
+                    zyte_api_url, auth=(zyte_api_key, ''), json=step1_params,
+                    verify=False, timeout=bounded_timeout((connect_timeout, read_timeout)),
                 )
-            logger.info("ScienceDirect no main.pdf capture (transient); retrying with fresh session")
-            continue
+            except requests.exceptions.RequestException as exc:
+                logger.warning(f"ScienceDirect PDF step1 failed: {exc}")
+                break
+            step1 = step1_resp.json()
+            if step1.get("status"):
+                last_status = step1.get("status") or 520
+                logger.warning(f"ScienceDirect PDF step1 provider status {last_status}")
+                break
 
-        capture = captures[0]
-        signed_url = capture.get("url") or ""
-        req_headers = (capture.get("request") or {}).get("headers") or {}
-        # Zyte returns request headers as a {name: value} map; convert to the
-        # customHttpRequestHeaders list shape.
-        custom_headers = [{"name": name, "value": value}
-                          for name, value in req_headers.items()]
+            captures = [c for c in (step1.get("networkCapture") or [])
+                        if "main.pdf" in (c.get("url") or "")]
+            if not captures:
+                html = step1.get("browserHtml", "") or ""
+                if any(marker in html.lower() for marker in _SCIENCEDIRECT_PAYWALL_MARKERS):
+                    logger.info(f"ScienceDirect no main.pdf capture + paywall markers; treating as no public PDF: {url}")
+                    return ResponseObject(
+                        content=html,
+                        headers=[{"name": "Content-Type", "value": "text/html"}],
+                        status_code=200,
+                        url=step1.get("url", url),
+                    )
+                logger.info("ScienceDirect no main.pdf capture (transient); retrying")
+                continue
 
-        step2_params = {
-            "url": signed_url,
-            "httpResponseBody": True,
-            "httpResponseHeaders": True,
-            "customHttpRequestHeaders": custom_headers,
-            "session": {"id": session_id},
-        }
-        try:
-            step2_resp = requests.post(
-                zyte_api_url, auth=(zyte_api_key, ''), json=step2_params,
-                verify=False, timeout=bounded_timeout((connect_timeout, read_timeout)),
-            )
-        except requests.exceptions.RequestException as exc:
-            logger.warning(f"ScienceDirect PDF step2 failed: {exc}")
-            continue
-        step2 = step2_resp.json()
-        if step2.get("status"):
-            last_status = step2.get("status") or 520
-            logger.warning(f"ScienceDirect PDF step2 provider status {last_status}")
-            continue
+            # the last capture: behind the security check the first is a redirect to it
+            capture = captures[-1]
+            signed_url = capture.get("url") or ""
+            req_headers = (capture.get("request") or {}).get("headers") or {}
+            # Zyte returns request headers as a {name: value} map; convert to the
+            # customHttpRequestHeaders list shape.
+            custom_headers = [{"name": name, "value": value}
+                              for name, value in req_headers.items()]
 
-        body = b64decode(step2.get("httpResponseBody", "")) if step2.get("httpResponseBody") else b""
-        if body[:5] == b"%PDF-":
-            logger.info(f"ScienceDirect PDF recovered ({len(body)} bytes): {url}")
-            return ResponseObject(
-                content=body,
-                headers=step2.get("httpResponseHeaders", []),
-                status_code=200,
-                url=step2.get("url", signed_url),
-            )
-        logger.info("ScienceDirect step2 returned non-PDF (transient); retrying with fresh session")
+            step2_params = {
+                "url": signed_url,
+                "httpResponseBody": True,
+                "httpResponseHeaders": True,
+                "customHttpRequestHeaders": custom_headers,
+                "session": {"id": session_id},
+            }
+            try:
+                step2_resp = requests.post(
+                    zyte_api_url, auth=(zyte_api_key, ''), json=step2_params,
+                    verify=False, timeout=bounded_timeout((connect_timeout, read_timeout)),
+                )
+            except requests.exceptions.RequestException as exc:
+                logger.warning(f"ScienceDirect PDF step2 failed: {exc}")
+                break
+            step2 = step2_resp.json()
+            if step2.get("status"):
+                last_status = step2.get("status") or 520
+                logger.warning(f"ScienceDirect PDF step2 provider status {last_status}")
+                break
+
+            body = b64decode(step2.get("httpResponseBody", "")) if step2.get("httpResponseBody") else b""
+            if body[:5] == b"%PDF-":
+                logger.info(f"ScienceDirect PDF recovered ({len(body)} bytes): {url}")
+                return ResponseObject(
+                    content=body,
+                    headers=step2.get("httpResponseHeaders", []),
+                    status_code=200,
+                    url=step2.get("url", signed_url),
+                )
+            logger.info(f"ScienceDirect step2 returned non-PDF ({len(body)} bytes, viewer try {viewer_try + 1}); retrying")
 
     return ResponseObject(content=b"", headers=[], status_code=last_status or 520, url=url)
 
 
-def _fetch_sciencedirect_am_pdf(pii, connect_timeout=10, read_timeout=60):
+def _fetch_sciencedirect_am_pdf(pii, connect_timeout=10, read_timeout=60, doi=None):
     """Fetch a ScienceDirect accepted-manuscript (`/am/pii/<PII>`) as PDF bytes.
 
     The open accepted manuscript is gated differently from the published-version
@@ -2049,7 +2085,8 @@ def _fetch_sciencedirect_am_pdf(pii, connect_timeout=10, read_timeout=60):
     is only served to a session that already loaded the article landing page.
     This recovers it with a three-page, single-Zyte-session flow:
 
-      1. browserHtml render of the `/abs/pii/<PII>` landing page (clears the
+      1. browserHtml render of the landing page, through https://doi.org/<doi> when it is an Elsevier DOI (faster
+         since 21 Dec 2026, see _fetch_sciencedirect_pdf), else `/abs/pii/<PII>` (clears the
          Cloudflare challenge, sets the session cookies). The `a[href*="/am/pii/"]`
          wait doubles as the entitlement gate: no such link -> no open manuscript.
       2. browserHtml render of the `/am/pii/<PII>` viewer in the SAME session;
@@ -2069,6 +2106,7 @@ def _fetch_sciencedirect_am_pdf(pii, connect_timeout=10, read_timeout=60):
     """
     zyte_api_url = "https://api.zyte.com/v1/extract"
     zyte_api_key = zyte_key.current()
+    read_timeout = max(read_timeout, 100)  # as in _fetch_sciencedirect_pdf
     landing_url = f"https://www.sciencedirect.com/science/article/abs/pii/{pii}"
     am_url = f"https://www.sciencedirect.com/science/article/am/pii/{pii}"
     last_status = 520
@@ -2081,7 +2119,7 @@ def _fetch_sciencedirect_am_pdf(pii, connect_timeout=10, read_timeout=60):
         # Step 1: landing page — clears Cloudflare, seeds the session, and the
         # AM-link wait is the entitlement gate.
         step1_params = {
-            "url": landing_url,
+            "url": _elsevier_doi_url(doi) or landing_url,
             "browserHtml": True,
             "actions": [{
                 "action": "waitForSelector",

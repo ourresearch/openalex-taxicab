@@ -15,7 +15,7 @@ import requests.exceptions
 import tenacity
 
 from . import deadline, page_class, zyte_key
-from .http_cache import http_get
+from .http_cache import http_get, is_sciencedirect_pdf_recipe_url
 from .log import _make_logger
 from .pdf_end import pdf_end
 from .util import guess_mime_type, has_pdf_magic
@@ -448,7 +448,10 @@ class Harvester:
             ])
 
         zyte_key.use(zyte_key_name)
-        deadline.start(started_at)
+        if fetch_mode != 'direct' and is_sciencedirect_pdf_recipe_url(url):
+            deadline.start(started_at, budget=deadline.SCIENCEDIRECT_PDF_BUDGET_SECONDS)
+        else:
+            deadline.start(started_at)
         try:
             response = http_get(url, ask_slowly=True, doi=doi, force_direct=(fetch_mode == 'direct'))
             # a PDF is never a challenge page; decoding a big one as text would cost ~its size in memory (#2784)

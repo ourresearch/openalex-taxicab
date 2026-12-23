@@ -244,27 +244,9 @@ class ScienceDirectUrlTests(unittest.TestCase):
             "https://pdf.sciencedirectassets.com/271610/1-s2.0-S0022247X18302294/main.pdf"))
         self.assertFalse(_is_sciencedirect_pdf_url("https://doi.org/10.1016/j.jmaa.2018.03.023"))
 
-    def test_sciencedirect_two_step_session_returns_pdf(self):
-        pdf_url = "https://www.sciencedirect.com/science/article/pii/S0022247X18302294/pdf"
-        signed_url = "https://pdf.sciencedirectassets.com/271610/1-s2.0-S0022247X18302294/main.pdf?tk=fake-test-token"
+    def _run_sciencedirect(self, url, doi, responses):
+        """http_get with Zyte's answers replayed in order; returns (response, the JSON of each Zyte call)."""
         captured = []
-        responses = [
-            {  # step 1: browser render with a main.pdf capture (response body is the stub)
-                "url": pdf_url,
-                "browserHtml": "<html>viewer</html>",
-                "networkCapture": [{
-                    "url": signed_url,
-                    "httpResponseBody": base64.b64encode(b"<!doctype html>stub").decode(),
-                    "request": {"headers": {"referer": pdf_url, "user-agent": "Zyte"}},
-                }],
-            },
-            {  # step 2: replay yields real PDF bytes
-                "statusCode": 200,
-                "url": signed_url,
-                "httpResponseHeaders": [{"name": "Content-Type", "value": "application/pdf"}],
-                "httpResponseBody": base64.b64encode(b"%PDF-1.7\nbody\n%%EOF").decode(),
-            },
-        ]
 
         class FakeResponse:
             def __init__(self, data):
@@ -278,88 +260,112 @@ class ScienceDirectUrlTests(unittest.TestCase):
             return FakeResponse(responses[len(captured) - 1])
 
         with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
-            response = http_get(pdf_url, doi="10.1016/j.jmaa.2018.03.023")
+            response = http_get(url, doi=doi)
+        self.assertEqual(len(captured), len(responses))
+        return response, captured
 
-        self.assertEqual(len(captured), 2)
-        self.assertTrue(captured[0]["browserHtml"])
-        # both calls share the same session id
-        self.assertEqual(captured[0]["session"]["id"], captured[1]["session"]["id"])
-        # step 2 replays the signed url + captured headers (map -> list shape)
-        self.assertEqual(captured[1]["url"], signed_url)
+    SD_PDF_URL = "https://www.sciencedirect.com/science/article/pii/S0022247X18302294/pdf"
+    SD_SIGNED_URL = ("https://pdf.sciencedirectassets.com/271610/1-s2.0-S0022247X18302294/main.pdf"
+                     "?tk=fake-test-token")
+    SD_DOI = "10.1016/j.jmaa.2018.03.023"
+    SD_LANDING = {"statusCode": 200, "url": "https://www.sciencedirect.com/science/article/pii/S0022247X18302294",
+                  "browserHtml": "<html>article</html>"}
+
+    def _sd_viewer(self, *signed_urls):
+        return {
+            "url": self.SD_PDF_URL,
+            "browserHtml": "<html>viewer</html>",
+            "networkCapture": [{
+                "url": signed,
+                "httpResponseBody": base64.b64encode(b"<!doctype html>stub").decode(),
+                "request": {"headers": {"referer": self.SD_PDF_URL, "user-agent": "Zyte"}},
+            } for signed in signed_urls or (self.SD_SIGNED_URL,)],
+        }
+
+    def _sd_replay(self, body=b"%PDF-1.7\nbody\n%%EOF"):
+        return {
+            "statusCode": 200,
+            "url": self.SD_SIGNED_URL,
+            "httpResponseHeaders": [{"name": "Content-Type", "value": "application/pdf"}],
+            "httpResponseBody": base64.b64encode(body).decode(),
+        }
+
+    def test_sciencedirect_enters_by_doi_then_viewer_then_replay(self):
+        response, calls = self._run_sciencedirect(
+            self.SD_PDF_URL, self.SD_DOI, [self.SD_LANDING, self._sd_viewer(), self._sd_replay()])
+        self.assertEqual([c["url"] for c in calls],
+                         ["https://doi.org/" + self.SD_DOI, self.SD_PDF_URL, self.SD_SIGNED_URL])
+        self.assertTrue(calls[0]["browserHtml"] and calls[1]["browserHtml"])
+        # every call of an attempt shares one session
+        self.assertEqual(len({c["session"]["id"] for c in calls}), 1)
+        # the replay carries the captured headers (map -> list shape)
         self.assertEqual(
-            captured[1]["customHttpRequestHeaders"],
-            [{"name": "referer", "value": pdf_url}, {"name": "user-agent", "value": "Zyte"}],
+            calls[2]["customHttpRequestHeaders"],
+            [{"name": "referer", "value": self.SD_PDF_URL}, {"name": "user-agent", "value": "Zyte"}],
         )
         self.assertTrue(response.content.startswith(b"%PDF-"))
         self.assertEqual(response.status_code, 200)
 
+    def test_sciencedirect_without_elsevier_doi_starts_at_the_viewer(self):
+        for doi in (None, "10.1053/j.gastro.2020.01.001"):
+            response, calls = self._run_sciencedirect(self.SD_PDF_URL, doi, [self._sd_viewer(), self._sd_replay()])
+            self.assertEqual([c["url"] for c in calls], [self.SD_PDF_URL, self.SD_SIGNED_URL])
+            self.assertTrue(response.content.startswith(b"%PDF-"))
+
     def test_sciencedirect_retry_on_520_uses_fresh_session(self):
-        pdf_url = "https://www.sciencedirect.com/science/article/pii/S0022247X18302294/pdf"
-        signed_url = "https://pdf.sciencedirectassets.com/271610/1-s2.0-S0022247X18302294/main.pdf?tk=fake-test-token"
-        captured = []
-        responses = [
-            {"status": 520, "detail": "ban-free response unavailable"},  # attempt 1 step1
-            {  # attempt 2 step1 with capture
-                "url": pdf_url,
-                "browserHtml": "<html>viewer</html>",
-                "networkCapture": [{
-                    "url": signed_url,
-                    "httpResponseBody": base64.b64encode(b"stub").decode(),
-                    "request": {"headers": {"referer": pdf_url}},
-                }],
-            },
-            {  # attempt 2 step2 -> PDF
-                "statusCode": 200,
-                "url": signed_url,
-                "httpResponseHeaders": [{"name": "Content-Type", "value": "application/pdf"}],
-                "httpResponseBody": base64.b64encode(b"%PDF-1.7\nbody\n%%EOF").decode(),
-            },
-        ]
+        banned = {"status": 520, "detail": "ban-free response unavailable"}
+        for first_attempt in ([banned], [self.SD_LANDING, banned], [self.SD_LANDING, self._sd_viewer(), banned]):
+            n = len(first_attempt)
+            response, calls = self._run_sciencedirect(
+                self.SD_PDF_URL, self.SD_DOI,
+                first_attempt + [self.SD_LANDING, self._sd_viewer(), self._sd_replay()])
+            self.assertEqual(calls[n]["url"], "https://doi.org/" + self.SD_DOI)
+            self.assertNotEqual(calls[0]["session"]["id"], calls[n]["session"]["id"])
+            self.assertEqual(len({c["session"]["id"] for c in calls[n:]}), 1)
+            self.assertTrue(response.content.startswith(b"%PDF-"))
 
-        class FakeResponse:
-            def __init__(self, data):
-                self._data = data
-
-            def json(self):
-                return self._data
-
-        def fake_post(*args, **kwargs):
-            captured.append(kwargs["json"])
-            return FakeResponse(responses[len(captured) - 1])
-
-        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
-            response = http_get(pdf_url, doi="10.1016/j.jmaa.2018.03.023")
-
-        self.assertEqual(len(captured), 3)
-        # the failed first attempt used a different session id than the successful retry
-        self.assertNotEqual(captured[0]["session"]["id"], captured[1]["session"]["id"])
-        self.assertEqual(captured[1]["session"]["id"], captured[2]["session"]["id"])
+    def test_sciencedirect_security_page_asks_the_viewer_again_in_the_same_session(self):
+        check_url = "https://pdf.sciencedirectassets.com/271610/1-s2.0-S0022247X18302294/main.pdf?tk=redirects"
+        response, calls = self._run_sciencedirect(self.SD_PDF_URL, self.SD_DOI, [
+            self.SD_LANDING,
+            self._sd_viewer(check_url, self.SD_SIGNED_URL),
+            self._sd_replay(b"<!doctype html><title>Security verification</title>"),
+            self._sd_viewer(),
+            self._sd_replay(),
+        ])
+        self.assertEqual(calls[2]["url"], self.SD_SIGNED_URL)  # the last capture is replayed, not the redirect
+        self.assertEqual(calls[3]["url"], self.SD_PDF_URL)
+        self.assertEqual(len({c["session"]["id"] for c in calls}), 1)
         self.assertTrue(response.content.startswith(b"%PDF-"))
 
+    def test_sciencedirect_security_page_is_never_stored(self):
+        check = self._sd_replay(b"<!doctype html><title>Security verification</title>")
+        response, _ = self._run_sciencedirect(
+            self.SD_PDF_URL, self.SD_DOI, [self.SD_LANDING, self._sd_viewer(), check, self._sd_viewer(), check] * 3)
+        self.assertEqual((response.status_code, response.content), (520, b""))
+
     def test_sciencedirect_paywall_html_passes_through(self):
-        pdf_url = "https://www.sciencedirect.com/science/article/pii/S0022247X18302294/pdf"
-        captured = []
-
-        class FakeResponse:
-            def json(self):
-                return {
-                    "url": pdf_url,
-                    "browserHtml": "<html><body>Purchase PDF or Sign in</body></html>",
-                    "networkCapture": [],
-                }
-
-        def fake_post(*args, **kwargs):
-            captured.append(kwargs["json"])
-            return FakeResponse()
-
-        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
-            response = http_get(pdf_url, doi="10.1016/j.jmaa.2018.03.023")
-
-        # no step 2, single browser call; returns HTML, not a PDF, at status 200
-        self.assertEqual(len(captured), 1)
+        response, calls = self._run_sciencedirect(self.SD_PDF_URL, self.SD_DOI, [
+            self.SD_LANDING,
+            {"url": self.SD_PDF_URL, "browserHtml": "<html><body>Purchase PDF or Sign in</body></html>",
+             "networkCapture": []},
+        ])
+        # no replay; returns HTML, not a PDF, at status 200
         self.assertEqual(response.status_code, 200)
         self.assertNotIsInstance(response.content, bytes)
         self.assertIn("Purchase PDF", response.content)
+
+    def test_only_sciencedirect_pdf_recipes_get_the_longer_budget(self):
+        from openalex_taxicab import deadline
+        from openalex_taxicab.http_cache import is_sciencedirect_pdf_recipe_url
+        self.assertGreater(deadline.SCIENCEDIRECT_PDF_BUDGET_SECONDS, deadline.REQUEST_BUDGET_SECONDS)
+        self.assertLess(deadline.SCIENCEDIRECT_PDF_BUDGET_SECONDS, 120)  # the caller's own timeout
+        self.assertTrue(is_sciencedirect_pdf_recipe_url(self.SD_PDF_URL))
+        self.assertTrue(is_sciencedirect_pdf_recipe_url(
+            "https://www.sciencedirect.com/science/article/am/pii/S0242649820300316?via%3Dihub"))
+        for other in ("https://doi.org/10.1016/j.jmaa.2018.03.023", "https://link.springer.com/content/pdf/a.pdf",
+                      "https://www.sciencedirect.com/science/article/pii/S0022247X18302294"):
+            self.assertFalse(is_sciencedirect_pdf_recipe_url(other))
 
     def test_sciencedirect_am_pii_matching(self):
         # accepted-manuscript URLs (with/without /pdf, with query) yield the PII
@@ -421,6 +427,7 @@ class ScienceDirectUrlTests(unittest.TestCase):
             response = http_get(am_url, doi="10.1016/j.annpat.2020.01.006")
 
         self.assertEqual(len(captured), 3)
+        self.assertEqual(captured[0]["url"], "https://doi.org/10.1016/j.annpat.2020.01.006")
         # all three calls share one session id so the signed asset stays valid
         self.assertEqual(captured[0]["session"]["id"], captured[1]["session"]["id"])
         self.assertEqual(captured[1]["session"]["id"], captured[2]["session"]["id"])
@@ -459,43 +466,6 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIsInstance(response.content, bytes)
         self.assertIn("Purchase PDF", response.content)
-
-    def test_sciencedirect_exhausted_returns_520_no_pdf(self):
-        pdf_url = "https://www.sciencedirect.com/science/article/pii/S0022247X18302294/pdf"
-        signed_url = "https://pdf.sciencedirectassets.com/271610/1-s2.0-S0022247X18302294/main.pdf?tk=fake-test-token"
-        captured = []
-
-        class FakeResponse:
-            def json(self):
-                # step1 always captures; step2 always returns non-PDF HTML
-                if len(captured) % 2 == 1:
-                    return {
-                        "url": pdf_url,
-                        "browserHtml": "<html>viewer</html>",
-                        "networkCapture": [{
-                            "url": signed_url,
-                            "httpResponseBody": base64.b64encode(b"stub").decode(),
-                            "request": {"headers": {"referer": pdf_url}},
-                        }],
-                    }
-                return {
-                    "statusCode": 200,
-                    "url": signed_url,
-                    "httpResponseHeaders": [{"name": "Content-Type", "value": "text/html"}],
-                    "httpResponseBody": base64.b64encode(b"<html>60kb not pdf</html>").decode(),
-                }
-
-        def fake_post(*args, **kwargs):
-            captured.append(kwargs["json"])
-            return FakeResponse()
-
-        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
-            response = http_get(pdf_url, doi="10.1016/j.jmaa.2018.03.023")
-
-        # 3 attempts x 2 calls each; exhausted -> 520 (NOT a retryable status), empty content
-        self.assertEqual(len(captured), 6)
-        self.assertEqual(response.status_code, 520)
-        self.assertEqual(response.content, b"")
 
     def test_ssrn_abstract_id_matching(self):
         self.assertEqual(_ssrn_abstract_id("https://doi.org/10.2139/ssrn.6239931",

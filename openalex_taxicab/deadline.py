@@ -14,8 +14,13 @@ import threading
 from time import time
 
 # Counted from when the load balancer received the request, so the answer goes back before
-# the load balancer's 60 s idle timeout.
+# the caller stops waiting (and, until 23 Dec 2026, before the load balancer's 60 s idle timeout).
 REQUEST_BUDGET_SECONDS = float(os.environ.get("TAXICAB_REQUEST_BUDGET_SECONDS", "55"))
+
+# The two ScienceDirect PDF recipes only (http_cache.is_sciencedirect_pdf_recipe_url): since 21 Dec 2026 Elsevier's bot
+# check makes them take 40-90 s (oxjob #1712). The load balancer's idle timeout is 125 s (was 60) and the caller waits
+# 120 s; every other fetch still answers within 55 s, so a slow host can't pile up threads.
+SCIENCEDIRECT_PDF_BUDGET_SECONDS = float(os.environ.get("TAXICAB_SCIENCEDIRECT_PDF_BUDGET_SECONDS", "90"))
 
 # Don't start a call with less than this left: it can't finish anyway.
 MIN_CALL_SECONDS = 2.0
