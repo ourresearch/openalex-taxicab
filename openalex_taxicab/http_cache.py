@@ -4,6 +4,7 @@ from html.parser import HTMLParser
 import os
 import re
 import socket
+import tempfile
 import uuid
 from dataclasses import dataclass
 from time import sleep, time
@@ -11,6 +12,7 @@ from typing import Optional
 import json
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
+import certifi
 import requests
 import tenacity
 from requests.utils import requote_uri
@@ -158,6 +160,9 @@ def _wake_blocked_read(resp):
         # Connection: close): http.client response -> buffered reader -> SocketIO -> socket.
         fp = getattr(getattr(raw, "_fp", None), "fp", None)
         sock = getattr(getattr(fp, "raw", None), "_sock", None)
+    # Through a TLS proxy the socket is urllib3's SSLTransport, which has no shutdown(); the real one is inside it
+    while sock is not None and not hasattr(sock, "shutdown"):
+        sock = getattr(sock, "socket", None)
     if sock is None:
         return
     try:
@@ -166,7 +171,8 @@ def _wake_blocked_read(resp):
         pass  # already closed
 
 
-def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, verify=False, session=None, proxies=None):
+def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, verify=False, session=None, proxies=None,
+                      on_size=None):
     """Direct GET that returns within the request budget: (response, body bytes).
 
     A requests timeout bounds the connect and each read, not the whole call: with both set to the
@@ -174,6 +180,8 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
     long as bytes keep coming (direct retries ran to 135 s on 17 Oct, oxjob #1712). So connect and
     first byte share the time left, and the body streams under a timer that closes the connection
     when the budget runs out; that raises DeadlineExceeded (the harvest answers 504).
+
+    on_size: called with the bytes read so far as a body streams in; what it raises stops the download.
     """
     get = (session or requests).get
     left = time_left()
@@ -189,21 +197,30 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
     out_of_time = threading.Event()
 
     def stop_download():
-        out_of_time.set()
+        out_of_time.set()  # the loop below stops at its next chunk; a read that waits for bytes has to be woken
         _wake_blocked_read(resp)
-        resp.close()
 
     timer = threading.Timer(max((time_left() or 0) - 0.5, 0.1), stop_download)
     timer.start()
     try:
-        body = b"".join(resp.iter_content(64 * 1024))
+        chunks, size = [], 0
+        for chunk in resp.iter_content(64 * 1024):
+            if out_of_time.is_set():
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if on_size is not None:
+                on_size(size)
+        body = b"".join(chunks)
     except Exception as e:
+        resp.close()
         if out_of_time.is_set():
             raise DeadlineExceeded(f"direct download of {url} ran out of time") from e
         raise
     finally:
         timer.cancel()
     if out_of_time.is_set():
+        resp.close()
         raise DeadlineExceeded(f"direct download of {url} ran out of time")
     return resp, body
 
@@ -1857,15 +1874,103 @@ def _extract_citation_pdf_url(html):
     return m.group(1) if m else None
 
 
+# oxjob #1712: Zyte's proxy mode with the header Zyte-File-Download: True has no ~10 MB limit (Zyte support, ticket
+# 139803, 25 Dec 2026; the header isn't in their docs). In a session the Zyte API answers a bigger file with the same 520
+# "Website Ban" as a ban, and that 520 ends the session (422 "Session has expired"), so the header goes on the first
+# request for the file. 25 Dec, failed links, header vs API: Oxford 12 of 12 vs 1 of 12, ACS 5 of 6 vs 0 of 6 (nearly all
+# files over 10 MB); 117 random links of the landing-page hosts: 50 PDFs vs 38, and 7 bans and timeouts vs 15. Not for a
+# plain fetch without a session: Oxford answered 520 to both tries.
+ZYTE_PROXY_HOST = "api.zyte.com:8014"
+
+
+def _zyte_proxy_ca_bundle():
+    """The usual roots (for the proxy itself) plus Zyte's CA (it re-signs the site's TLS), in one file for requests.
+    Zyte's: https://docs.zyte.com/_static/zyte-ca.crt, valid to May 2035."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "zyte-ca.crt")) as f:
+        zyte_ca = f.read()
+    with tempfile.NamedTemporaryFile("w", prefix="zyte-proxy-ca-", suffix=".pem", delete=False) as bundle:
+        bundle.write(certifi.contents() + "\n" + zyte_ca)
+    return bundle.name
+
+
+ZYTE_PROXY_CA_BUNDLE = _zyte_proxy_ca_bundle()
+
+
+class _FileTooBig(Exception):
+    pass
+
+
+def _download_pdf_in_session(url, session_id):
+    """(status, response) for the PDF at url, of any size up to RANGE_MAX_PDF_BYTES, in a Zyte session that has already
+    rendered a page of the site. response is None unless the body is a PDF; the status is then Zyte's or the site's,
+    or None when nothing answered.
+
+    Proxy mode doesn't say where a redirect ended, so the response carries the URL asked for."""
+    started = time()
+    reserved, out_of_time = 0, False
+
+    def on_size(size):
+        # The size isn't known up front (chunked), so a big file takes its share of the byte budget as it grows
+        nonlocal reserved
+        if size <= RANGE_MIN_PDF_BYTES:
+            return
+        left = time_left()
+        if left is not None and left < RANGE_STORE_SECONDS:
+            raise DeadlineExceeded(f"no time left to store {url}: {size} bytes in {elapsed(started, 1)} s")
+        if size > RANGE_MAX_PDF_BYTES:
+            raise _FileTooBig(f"over {RANGE_MAX_PDF_BYTES} bytes")
+        while reserved < size:
+            if not _reserve_range_bytes(RANGE_CHUNK_BYTES, url):
+                raise _FileTooBig("no room for another big PDF now")
+            reserved += RANGE_CHUNK_BYTES
+
+    try:
+        resp, body = get_within_budget(
+            url,
+            headers={"Zyte-File-Download": "True", "Zyte-Session-ID": session_id},
+            connect_timeout=ZYTE_TIMEOUT[0],
+            read_timeout=ZYTE_TIMEOUT[1],
+            verify=ZYTE_PROXY_CA_BUNDLE,
+            proxies=dict.fromkeys(("http", "https"), f"https://{zyte_key.current()}:@{ZYTE_PROXY_HOST}"),
+            on_size=on_size,
+        )
+    except _FileTooBig as e:
+        logger.info(f"Not fetching {url}: {e}")
+        return 520, None
+    except DeadlineExceeded:
+        out_of_time = True
+    except Exception as e:
+        # No error leaves this block, and only its type is logged: its text and its frames, which Sentry copies, can hold
+        # the proxy's URL, and so the key
+        logger.warning(f"File download of {url} failed: {type(e).__name__}")
+        return None, None
+    finally:
+        _release_range_bytes(reserved)
+    if out_of_time:
+        raise DeadlineExceeded(f"file download of {url} ran out of time after {elapsed(started, 1)} s")
+    if resp.status_code != 200 or not has_pdf_magic(body):
+        logger.info(f"File download of {url}: no PDF, {resp.status_code} {resp.headers.get('Zyte-Error-Title', '')}")
+        return resp.status_code, None
+    logger.info(f"File download of {url}: {len(body)} bytes in {elapsed(started, 1)} s")
+    return 200, ResponseObject(
+        content=body,
+        headers=[{"name": k, "value": v} for k, v in resp.headers.items()],
+        status_code=200,
+        url=url,
+    )
+
+
 def _fetch_via_landing_page(direct_pdf_url, doi):
     """Two-step Zyte session fetch for Cloudflare-protected publishers.
 
     1. Browser-fetch https://doi.org/<doi> with a fresh session id, capturing
        the landing-page HTML.
     2. Extract <meta name="citation_pdf_url" content="..."> from that HTML.
-    3. Plain-HTTP fetch the citation URL with the same session id; Zyte
-       routes both calls through the same egress IP and persists cookies,
-       which is what the bot protection requires.
+    3. Fetch the citation URL with the same session id; Zyte routes both
+       calls through the same egress IP and persists cookies, which is what
+       the bot protection requires. First as a file download, which has no
+       10 MB limit (_download_pdf_in_session); an answer that isn't a PDF is
+       asked for again through the API, which names the final URL.
 
     Returns a ResponseObject. The body may be a PDF (`%PDF-` bytes) or HTML
     (the publisher's abstract page when the work is paywalled) — the caller
@@ -1914,7 +2019,14 @@ def _fetch_via_landing_page(direct_pdf_url, doi):
         citation_url = citation_url.replace("/doi/pdf/", "/doi/pdfdirect/", 1)
     logger.info(f"Landing-page rewrite: landing={landing_url} citation_pdf_url={citation_url}")
 
-    # Step 2: plain-HTTP fetch the PDF URL with the same session
+    # Step 2: the PDF with the same session, as a file download
+    status, pdf = _download_pdf_in_session(citation_url, session_id)
+    if pdf is not None:
+        return pdf
+    if status == 520:  # a ban, or too big for us; it ended the session, so the API could only answer 422
+        return ResponseObject(content=b'', headers=[], status_code=520, url=citation_url)
+
+    # Not a PDF (a closed article's page, an error page) or no answer: the API's plain fetch
     step2_resp = requests.post(
         zyte_api_url, auth=(zyte_api_key, ''),
         json={
@@ -1978,7 +2090,10 @@ def is_sciencedirect_pdf_recipe_url(url):
 
 def needs_longer_budget(url, doi=None):
     """True when http_get answers this URL with a recipe that often takes over 55 s (deadline.SCIENCEDIRECT_PDF_BUDGET_SECONDS)."""
-    return is_sciencedirect_pdf_recipe_url(url) or bool(doi and _is_session_only_pdf_url(url))
+    return is_sciencedirect_pdf_recipe_url(url) or bool(doi and (
+        _is_session_only_pdf_url(url)
+        # Oxford's sessions took 22-83 s on 25 Dec 2026, and over a third of its fetches ran out of the usual 55 s
+        or (_looks_like_direct_pdf_url(url) and _host_matches(url, ["academic.oup.com"]))))
 
 
 def _elsevier_doi_url(doi):

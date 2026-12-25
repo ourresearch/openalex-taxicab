@@ -1,15 +1,17 @@
 import base64
+import os
 import sys
 import types
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
 import tenacity
 
 sys.modules.setdefault("unidecode", types.SimpleNamespace(unidecode=lambda value: value))
 sys.modules.setdefault("magic", types.SimpleNamespace(Magic=lambda mime=True: types.SimpleNamespace(from_buffer=lambda content: "text/html")))
 
-from openalex_taxicab import page_class
+from openalex_taxicab import deadline, http_cache, page_class
 from openalex_taxicab.http_cache import (
     ResponseObject,
     _is_nva_file_url,
@@ -1747,7 +1749,8 @@ class NeurologyLandingPageRouteTests(unittest.TestCase):
                 "httpResponseBody": base64.b64encode(b"%PDF-1.7\nbody\n%%EOF").decode(),
             })
 
-        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
+        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
+                patch("openalex_taxicab.http_cache._download_pdf_in_session", return_value=(200, None)):
             response = http_get(caller_url, doi=doi)
 
         self.assertEqual(requested[0], f"https://doi.org/{doi}")
@@ -1808,7 +1811,8 @@ class LandingPageSessionViewerTests(unittest.TestCase):
             requested.append(kwargs["json"])
             return Mock(json=lambda payload=payloads[len(requested) - 1]: payload)
 
-        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
+        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
+                patch("openalex_taxicab.http_cache._download_pdf_in_session", return_value=(200, None)):
             response = http_get(self.PDF_URL, doi=self.DOI)
         self.assertEqual([r["url"] for r in requested], [f"https://doi.org/{self.DOI}", self.PDF_URL])
         self.assertEqual(len({r["session"]["id"] for r in requested}), 1)
@@ -1828,6 +1832,105 @@ class LandingPageSessionViewerTests(unittest.TestCase):
         response = self._get("https://www.cysticfibrosisjournal.com/", self.VIEWER.encode())
         self.assertEqual(response.url, self.PDF_URL)
         self.assertTrue(page_class.is_pdf_viewer(response.content))
+
+
+class SessionFileDownloadTests(unittest.TestCase):
+    """oxjob #1712: in a session, the PDF is asked for as a file download, which has no 10 MB limit."""
+    URL = "https://academic.oup.com/nar/advance-article-pdf/doi/10.1093/nar/gkag1174/73939553/gkag1174.pdf"
+    DOI = "10.1093/nar/gkag1174"
+
+    def _get(self, status=200, body=b"", error=None, api_body=b"<html>The article</html>"):
+        """http_get with the download answering (status, body) or raising; returns (response, API requests, get kwargs)."""
+        posts, gets = [], []
+
+        def fake_post(*args, **kwargs):
+            posts.append(kwargs["json"])
+            if "browserHtml" in kwargs["json"]:
+                return Mock(json=lambda: {"url": "https://academic.oup.com/nar/article/x", "browserHtml": "<html></html>"})
+            return Mock(json=lambda: {"url": self.URL + "?final", "statusCode": 200, "httpResponseHeaders": [],
+                                      "httpResponseBody": base64.b64encode(api_body).decode()})
+
+        def fake_get(url, **kwargs):
+            gets.append((url, kwargs))
+            if error:
+                raise error
+            chunks = [body[i:i + 65536] for i in range(0, len(body), 65536)]
+            return Mock(status_code=status, headers={"content-type": "application/pdf"}, content=body, raw=None,
+                        iter_content=lambda n: iter(chunks))
+
+        deadline.start(budget=90)
+        try:
+            with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
+                    patch("openalex_taxicab.http_cache.requests.get", side_effect=fake_get), \
+                    patch.dict("os.environ", {"ZYTE_API_KEY": "k3y"}):
+                response = http_cache._fetch_via_landing_page(self.URL, self.DOI)
+        finally:
+            deadline.clear()
+        self.assertEqual(http_cache._range_bytes_in_flight, 0)
+        return response, posts, gets
+
+    def test_big_pdf_comes_whole_in_the_session_of_the_landing_page(self):
+        body = b"%PDF-1.7\n" + b"x" * 25_000_000 + b"\n%%EOF"
+        response, posts, gets = self._get(body=body)
+        self.assertEqual((response.status_code, response.url, response.content == body), (200, self.URL, True))
+        self.assertEqual(len(posts), 1)  # the landing page only
+        url, kwargs = gets[0]
+        self.assertEqual(url, self.URL)
+        self.assertEqual(kwargs["headers"], {"Zyte-File-Download": "True", "Zyte-Session-ID": posts[0]["session"]["id"]})
+        self.assertEqual(kwargs["proxies"]["https"], "https://k3y:@api.zyte.com:8014")
+        self.assertEqual(kwargs["verify"], http_cache.ZYTE_PROXY_CA_BUNDLE)
+
+    def test_a_page_instead_of_a_pdf_is_asked_for_through_the_api(self):
+        for status in (200, 403, 500):
+            with self.subTest(status=status):
+                response, posts, _ = self._get(status=status, body=b"<html>Get access</html>")
+                self.assertEqual(response.url, self.URL + "?final")
+                self.assertIn("The article", response.content)
+                self.assertEqual(posts[0]["session"], posts[1]["session"])
+
+    def test_a_ban_ends_the_session_so_nothing_more_is_asked(self):
+        response, posts, _ = self._get(status=520, body=b"{}")
+        self.assertEqual((response.status_code, len(posts)), (520, 1))
+
+    def test_a_file_over_the_cap_or_without_room_is_dropped(self):
+        body = b"%PDF-1.7\n" + b"x" * 12_000_000
+        with patch("openalex_taxicab.http_cache.RANGE_MAX_PDF_BYTES", 11_000_000):
+            response, posts, _ = self._get(body=body)
+        self.assertEqual((response.status_code, len(posts)), (520, 1))
+        with patch("openalex_taxicab.http_cache.RANGE_INFLIGHT_BYTES", 5_000_000):
+            response, posts, _ = self._get(body=body)
+        self.assertEqual((response.status_code, len(posts)), (520, 1))
+
+    def test_a_broken_connection_falls_back_to_the_api_and_never_logs_the_key(self):
+        error = requests.exceptions.ProxyError("Cannot connect to https://k3y:@api.zyte.com:8014")
+        with self.assertLogs(http_cache.logger, "WARNING") as logs:
+            response, posts, _ = self._get(error=error, api_body=b"%PDF-1.7\nsmall\n%%EOF")
+        self.assertTrue(response.content.startswith(b"%PDF-"))
+        self.assertNotIn("k3y", "".join(logs.output))
+
+    def test_out_of_time_carries_nothing_of_the_failed_call(self):
+        with self.assertRaises(deadline.DeadlineExceeded) as caught:
+            self._get(error=deadline.DeadlineExceeded("k3y"))
+        error = caught.exception
+        self.assertIsNone(error.__cause__ or error.__context__)
+        self.assertNotIn("k3y", str(error))
+
+    def test_a_blocked_read_through_a_tls_proxy_is_woken(self):
+        real = Mock(spec=["shutdown"])
+        transport = types.SimpleNamespace(socket=real)  # urllib3's SSLTransport: a socket inside, no shutdown()
+        http_cache._wake_blocked_read(Mock(raw=Mock(connection=Mock(sock=transport))))
+        real.shutdown.assert_called_once()
+
+    def test_the_ca_bundle_holds_the_usual_roots_and_zytes(self):
+        with open(http_cache.ZYTE_PROXY_CA_BUNDLE) as f:
+            bundle = f.read()
+        self.assertGreater(bundle.count("BEGIN CERTIFICATE"), 50)
+        with open(os.path.join(os.path.dirname(http_cache.__file__), "zyte-ca.crt")) as f:
+            self.assertIn(f.read(), bundle)
+
+    def test_oxford_gets_the_longer_budget(self):
+        self.assertTrue(http_cache.needs_longer_budget(self.URL, self.DOI))
+        self.assertFalse(http_cache.needs_longer_budget("https://academic.oup.com/nar/article/54/1/1/1", self.DOI))
 
 
 # Elsevier linkinghub's "Redirecting" stub as stored (taxicab_id 3a22c679-f8f3-4f13-8569-390abe45ff86), trimmed
