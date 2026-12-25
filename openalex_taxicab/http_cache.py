@@ -1555,6 +1555,36 @@ LANDING_PAGE_REWRITE_HOSTS = [
     "neurology.org",
 ]
 
+# Since 21 Dec 2026 these hosts ban Zyte's plain body fetch of a PDF link (520 "Website Ban" after ~36 s) and refuse a
+# direct fetch (403), while the landing-page session still gets the file (oxjob #1712). 24-25 Dec, failed links of open
+# articles, session vs plain at the same time: RSC 14 of 14 vs 0, AIP 11 of 14 vs 0, JAMA 8 of 8 vs 0, Emerald 7 of 8 vs
+# 1, JACC 6 of 8 vs 0, Royal Society 4 of 5 vs 2, ACS 9 of 22 vs 4. Session only: Cell, Lancet, MIT Press and ScienceOpen
+# 4 of 4 each, ChemRxiv 3 of 4, PNAS and CABI 2 of 4, AHA 4 of 6. A closed article gives its page, as before. The
+# session takes 15-60 s, so these fetches get the longer budget (needs_longer_budget).
+SESSION_ONLY_PDF_HOSTS = [
+    "pubs.rsc.org",
+    "books.rsc.org",
+    "pubs.aip.org",
+    "pubs.acs.org",
+    "jamanetwork.com",
+    "emerald.com",
+    "jacc.org",
+    "royalsocietypublishing.org",
+    "ahajournals.org",
+    "journals.uchicago.edu",
+    "cell.com",
+    "thelancet.com",
+    "chemrxiv.org",
+    "scienceopen.com",
+    "direct.mit.edu",
+    "pnas.org",
+    "cabidigitallibrary.org",
+]
+
+# The society journals Elsevier hosts, ~290 sites with one link form, /article/S0002-9149(00)01098-5/pdf: same ban, same
+# day (~1,500 links a day, ~70% banned since; 14 of 24 open ones by session).
+_ELSEVIER_SOCIETY_PDF_PATH_RE = re.compile(r"^/article/(?:PII)?S\d{4}-?\d{3}[\dX].*/pdf/?$", re.IGNORECASE)
+
 # Hosts whose landing pages advertise citation_pdf_url=/doi/pdf/<doi>, which serves
 # an HTML reader shell rather than PDF bytes. Only /doi/pdfdirect/<doi> returns the
 # file, so the meta tag has to be upgraded rather than trusted. Verified live on
@@ -1802,10 +1832,24 @@ def _host_matches(url, hosts):
     return any(re.search(f"(^|[./])({re.escape(host)})(/|$)", url) for host in hosts)
 
 
+def _is_session_only_pdf_url(url):
+    """True for a PDF link on a host that has banned the plain fetch since 21 Dec 2026 (SESSION_ONLY_PDF_HOSTS)."""
+    if not _looks_like_direct_pdf_url(url):
+        return False
+    if _host_matches(url, SESSION_ONLY_PDF_HOSTS):
+        return True
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    # JBC's links are rewritten to its full-text page instead (jbc_fulltext_url_from_url)
+    return bool(_ELSEVIER_SOCIETY_PDF_PATH_RE.match(path)) and not _host_matches(url, ["jbc.org"])
+
+
 def _should_use_landing_page_rewrite(url):
     if not _looks_like_direct_pdf_url(url):
         return False
-    return _host_matches(url, LANDING_PAGE_REWRITE_HOSTS)
+    return _host_matches(url, LANDING_PAGE_REWRITE_HOSTS) or _is_session_only_pdf_url(url)
 
 
 def _extract_citation_pdf_url(html):
@@ -1895,12 +1939,25 @@ def _fetch_via_landing_page(direct_pdf_url, doi):
     body = b64decode(step2.get("httpResponseBody", "")) if step2.get("httpResponseBody") else b''
     is_pdf = has_pdf_magic(body)
     content = body if is_pdf else body.decode('utf-8', 'ignore')
+    final_url = step2.get("url", citation_url)
+
+    # Elsevier's journal sites may answer a PDF link with an empty PDF viewer; the article page from step 1 says more
+    # (http_get's own swap for these viewers asks for the full-text page again). A home page is never the article.
+    if (not is_pdf and html and elsevier_journal_fulltext_url_from_pdf_viewer(final_url)
+            and page_class.is_pdf_viewer(content) and urlsplit(landing_url).path not in ('', '/')):
+        logger.info(f"Landing-page rewrite: PDF viewer at {final_url}, keeping the article page {landing_url}")
+        return ResponseObject(
+            content=html,
+            headers=[{"name": "Content-Type", "value": "text/html"}],
+            status_code=200,
+            url=landing_url,
+        )
 
     return ResponseObject(
         content=content,
         headers=step2.get("httpResponseHeaders", []),
         status_code=step2.get("statusCode") or 200,
-        url=step2.get("url", citation_url),
+        url=final_url,
     )
 
 
@@ -1917,6 +1974,11 @@ _SCIENCEDIRECT_PAYWALL_MARKERS = (
 def is_sciencedirect_pdf_recipe_url(url):
     """True when http_get answers this URL with one of the two ScienceDirect PDF recipes below (2-4 Zyte calls)."""
     return _is_sciencedirect_pdf_url(url) or _sciencedirect_am_pii(url) is not None
+
+
+def needs_longer_budget(url, doi=None):
+    """True when http_get answers this URL with a recipe that often takes over 55 s (deadline.SCIENCEDIRECT_PDF_BUDGET_SECONDS)."""
+    return is_sciencedirect_pdf_recipe_url(url) or bool(doi and _is_session_only_pdf_url(url))
 
 
 def _elsevier_doi_url(doi):

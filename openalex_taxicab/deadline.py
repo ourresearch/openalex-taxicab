@@ -17,9 +17,10 @@ from time import time
 # the caller stops waiting (and, until 23 Dec 2026, before the load balancer's 60 s idle timeout).
 REQUEST_BUDGET_SECONDS = float(os.environ.get("TAXICAB_REQUEST_BUDGET_SECONDS", "55"))
 
-# The two ScienceDirect PDF recipes only (http_cache.is_sciencedirect_pdf_recipe_url): since 21 Dec 2026 Elsevier's bot
-# check makes them take 40-90 s (oxjob #1712). The load balancer's idle timeout is 125 s (was 60) and the caller waits
-# 120 s; every other fetch still answers within 55 s, so a slow host can't pile up threads.
+# The two ScienceDirect PDF recipes and the PDF links only a browser session gets (http_cache.needs_longer_budget): since
+# 21 Dec 2026 the sites' bot checks make them take 40-90 s and 15-60 s (oxjob #1712). The load balancer's idle timeout is
+# 125 s (was 60) and the caller waits 120 s; every other fetch still answers within 55 s, so a slow host can't pile up
+# threads.
 SCIENCEDIRECT_PDF_BUDGET_SECONDS = float(os.environ.get("TAXICAB_SCIENCEDIRECT_PDF_BUDGET_SECONDS", "90"))
 
 # Don't start a call with less than this left: it can't finish anyway.

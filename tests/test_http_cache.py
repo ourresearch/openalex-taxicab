@@ -2,7 +2,7 @@ import base64
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import tenacity
 
@@ -937,7 +937,7 @@ class ScienceDirectUrlTests(unittest.TestCase):
             return FakeResponse()
 
         with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
-            response = http_get(pdf_url, doi="10.1021/example")
+            response = http_get(pdf_url)
 
         self.assertEqual(len(captured), 1)
         self.assertTrue(captured[0]["httpResponseBody"])
@@ -976,7 +976,7 @@ class ScienceDirectUrlTests(unittest.TestCase):
             return FakeResponse(responses[len(captured) - 1])
 
         with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
-            response = http_get(pdf_url, doi="10.1021/example")
+            response = http_get(pdf_url)
 
         self.assertEqual(len(captured), 2)
         self.assertNotIn("customHttpRequestHeaders", captured[0])
@@ -1377,7 +1377,8 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertIn("Gastroenterology article", str(response.content))
 
 
-    def _fetch_viewer_then_fulltext(self, pdf_url, fulltext_url, viewer_html, doi, landed_url=None):
+    def _fetch_viewer_then_fulltext(self, pdf_url, fulltext_url, viewer_html, landed_url=None):
+        # without a DOI: with one, these links go through the landing-page session (LandingPageSessionViewerTests)
         captured = []
         responses = [
             {
@@ -1401,7 +1402,7 @@ class ScienceDirectUrlTests(unittest.TestCase):
             return responses[len(captured) - 1]
 
         with patch("openalex_taxicab.http_cache.call_with_zyte_api", side_effect=fake_call_with_zyte_api):
-            response = http_get(pdf_url, doi=doi)
+            response = http_get(pdf_url)
 
         self.assertEqual([c[0] for c in captured], [pdf_url, fulltext_url])
         return response
@@ -1412,7 +1413,6 @@ class ScienceDirectUrlTests(unittest.TestCase):
             "https://www.gastrojournal.org/article/S0016-5085(17)32098-X/fulltext",
             '<!DOCTYPE html><html><!-- the placeholder in the body style is for an optional background-color -->'
             '<head></head><body> </body></html>',
-            "10.1016/s0016-5085(17)32098-x",
             landed_url="https://www.gastrojournal.org/",
         )
         self.assertEqual(response.url, "https://www.gastrojournal.org/article/S0016-5085(17)32098-X/pdf")
@@ -1426,7 +1426,6 @@ class ScienceDirectUrlTests(unittest.TestCase):
             '<!DOCTYPE html><html style="height:100%;width:100%"><!-- the placeholder in the body style is for an '
             'optional background-color --><head></head><body style="height:100%;width:100%;overflow:hidden;margin:0;'
             'padding:0;background-color:rgb(40,40,40);"> </body></html>',
-            "10.1016/s1569-1993(24)00001-0",
         )
         self.assertEqual(response.url, "https://www.cysticfibrosisjournal.com/article/S1569-1993(24)00001-0/fulltext")
         self.assertIn("The article", str(response.content))
@@ -1437,7 +1436,6 @@ class ScienceDirectUrlTests(unittest.TestCase):
             "https://www.cell.com/current-biology/fulltext/S0960-9822(95)00080-7",
             '<!doctype html> <html> <head> <link rel="stylesheet" '
             'href="chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/pdf_embedder.css"> </head> <body></body></html>',
-            "10.1016/s0960-9822(95)00080-7",
         )
         self.assertEqual(response.url, "https://www.cell.com/current-biology/fulltext/S0960-9822(95)00080-7")
         self.assertIn("The article", str(response.content))
@@ -1756,12 +1754,80 @@ class NeurologyLandingPageRouteTests(unittest.TestCase):
         self.assertEqual(requested[1], f"https://www.neurology.org/doi/pdfdirect/{doi}")
         self.assertTrue(response.content.startswith(b"%PDF-"))
 
+    def test_hosts_that_ban_the_plain_fetch_route_through_landing_page(self):
+        from openalex_taxicab.http_cache import needs_longer_budget
+        for url in (
+            "https://pubs.rsc.org/an/article-pdf/doi/10.1039/D6AN00664G/15329236/d6an00664g.pdf",
+            "https://pubs.aip.org/aip/acp/article-pdf/doi/10.1063/12.0047819/21232723/010002_1_12.0047819.pdf",
+            "https://pubs.acs.org/aabmcb/article-pdf/doi/10.1021/acsabm.6c00930/69581190/mt-2026-00930a.pdf",
+            "https://www.jacc.org/doi/pdf/10.1016/j.jacadv.2024.100966?download=true",
+            "https://www.cell.com/iscience/pdf/S2589-0042(26)03584-4.pdf",
+            "https://www.thelancet.com/pdfs/journals/ebiom/PIIS2352-3964(14)00015-2.pdf",
+            "https://www.ajconline.org/article/S0002-9149(00)01098-5/pdf",
+            "http://www.jacionline.org/article/S0091-6749%2808%2901354-7/pdf",
+            "http://www.techvir.com/article/S1089251623000094/pdf",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(_should_use_landing_page_rewrite(url))
+                self.assertTrue(needs_longer_budget(url, "10.1/x"))
+                self.assertFalse(needs_longer_budget(url))  # without a DOI there is no landing page to start from
+        for url in (
+            "https://pubs.rsc.org/en/content/articlelanding/2026/an/d6an00664g",
+            "https://www.ajconline.org/article/S0002-9149(00)01098-5/fulltext",
+            "https://www.jbc.org/article/S0021-9258(26)02685-2/pdf",  # goes to the full-text page
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(_should_use_landing_page_rewrite(url))
+        # hosts that were in the session route before keep the usual budget
+        self.assertFalse(needs_longer_budget("https://www.mdpi.com/2673-4095/8/1/2/pdf", "10.3390/x"))
+
     def test_unlisted_host_pdf_url_does_not_route(self):
         self.assertFalse(
             _should_use_landing_page_rewrite(
                 "https://www.frontiersin.org/articles/10.3389/fviro.2022.994843/pdf"
             )
         )
+
+
+class LandingPageSessionViewerTests(unittest.TestCase):
+    """A closed article on an Elsevier journal site: the session's PDF request may get an empty PDF viewer."""
+    PDF_URL = "https://www.cysticfibrosisjournal.com/article/S1569-1993(24)00001-0/pdf"
+    DOI = "10.1016/s1569-1993(24)00001-0"
+    VIEWER = ('<!DOCTYPE html><html style="height:100%;width:100%"><!-- the placeholder in the body style is for an '
+              'optional background-color --><head></head><body> </body></html>')
+
+    def _get(self, landing_url, body):
+        payloads = [
+            {"url": landing_url, "browserHtml": "<html><title>The article</title><p>Text.</p></html>"},
+            {"url": self.PDF_URL, "statusCode": 200, "httpResponseHeaders": [],
+             "httpResponseBody": base64.b64encode(body).decode()},
+        ]
+        requested = []
+
+        def fake_post(*args, **kwargs):
+            requested.append(kwargs["json"])
+            return Mock(json=lambda payload=payloads[len(requested) - 1]: payload)
+
+        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
+            response = http_get(self.PDF_URL, doi=self.DOI)
+        self.assertEqual([r["url"] for r in requested], [f"https://doi.org/{self.DOI}", self.PDF_URL])
+        self.assertEqual(len({r["session"]["id"] for r in requested}), 1)
+        return response
+
+    def test_pdf_is_returned(self):
+        response = self._get("https://www.cysticfibrosisjournal.com/article/x/fulltext", b"%PDF-1.7\nbody\n%%EOF")
+        self.assertTrue(response.content.startswith(b"%PDF-"))
+
+    def test_viewer_gives_the_article_page_already_rendered(self):
+        landing_url = "https://www.cysticfibrosisjournal.com/article/S1569-1993(24)00001-0/fulltext"
+        response = self._get(landing_url, self.VIEWER.encode())
+        self.assertEqual((response.url, response.status_code), (landing_url, 200))
+        self.assertIn("The article", response.content)
+
+    def test_viewer_is_kept_when_the_landing_page_is_the_home_page(self):
+        response = self._get("https://www.cysticfibrosisjournal.com/", self.VIEWER.encode())
+        self.assertEqual(response.url, self.PDF_URL)
+        self.assertTrue(page_class.is_pdf_viewer(response.content))
 
 
 # Elsevier linkinghub's "Redirecting" stub as stored (taxicab_id 3a22c679-f8f3-4f13-8569-390abe45ff86), trimmed
