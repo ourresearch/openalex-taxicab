@@ -882,7 +882,7 @@ _FILE_URL_RE = re.compile(r"\.pdf\b|/pdf\b|download|bitstream|/files?/|/content\
 # On them the plain GET's 520 often takes 40-55 s, leaving no time for ranges, so a file URL asks for its size first.
 # Not zenodo.org: most of its files are small and it gets tens of thousands of fetches a day; Zyte's HEAD there took
 # over 20 s on 43% of them (1 Dec 2026, 11:28-13:30 CT), which halved a 40,000-file campaign's rate and sent 10% of
-# its fetches past the request budget. A big Zenodo PDF still gets ranges after the plain GET's 520.
+# its fetches past the request budget. Its PDFs are asked for as file downloads instead (_is_zenodo_pdf_url).
 RANGE_FIRST_HOSTS = (
     "teses.usp.br",
     "archaeologydataservice.ac.uk",
@@ -1406,6 +1406,12 @@ def http_get(url,
             if big_pdf is not None:
                 return big_pdf
 
+        # oxjob #1712: anything but a PDF (a restricted record's page, a ban, no answer) goes on to the plain fetch
+        if _is_zenodo_pdf_url(url):
+            _, pdf = _download_pdf(url)
+            if pdf is not None:
+                return pdf
+
         zyte_api_response = call_with_zyte_api(url, zyte_params)
         good_status_code = zyte_api_response.get('statusCode')
         bad_status_code = zyte_api_response.get('status')
@@ -1913,9 +1919,16 @@ def _extract_citation_pdf_url(html):
 # 139803, 25 Dec 2026; the header isn't in their docs). In a session the Zyte API answers a bigger file with the same 520
 # "Website Ban" as a ban, and that 520 ends the session (422 "Session has expired"), so the header goes on the first
 # request for the file. 25 Dec, failed links, header vs API: Oxford 12 of 12 vs 1 of 12, ACS 5 of 6 vs 0 of 6 (nearly all
-# files over 10 MB); 117 random links of the landing-page hosts: 50 PDFs vs 38, and 7 bans and timeouts vs 15. Not for a
-# plain fetch without a session: Oxford answered 520 to both tries.
+# files over 10 MB); 117 random links of the landing-page hosts: 50 PDFs vs 38, and 7 bans and timeouts vs 15. Without a
+# session it depends on the site: Oxford answered 520 to both tries, Zenodo gives its files (27 Dec, 13 of 14).
 ZYTE_PROXY_HOST = "api.zyte.com:8014"
+
+_ZENODO_PDF_RE = re.compile(r"^https?://(www\.)?zenodo\.org/records/\d+/files/[^?#]+\.pdf([?#]|$)", re.IGNORECASE)
+
+
+def _is_zenodo_pdf_url(url):
+    """A PDF in a Zenodo record. The plain fetch's 520 on one over 10 MB took ~50 s, which left no time for ranges."""
+    return bool(_ZENODO_PDF_RE.match(url))
 
 
 def _zyte_proxy_ca_bundle():
@@ -1935,14 +1948,19 @@ class _FileTooBig(Exception):
     pass
 
 
-def _download_pdf_in_session(url, session_id):
-    """(status, response) for the PDF at url, of any size up to RANGE_MAX_PDF_BYTES, in a Zyte session that has already
-    rendered a page of the site. response is None unless the body is a PDF; the status is then Zyte's or the site's,
-    or None when nothing answered.
+def _download_pdf(url, session_id=None, headers=None):
+    """(status, response) for the PDF at url, of any size up to RANGE_MAX_PDF_BYTES. response is None unless the body is
+    a PDF; the status is then Zyte's or the site's, or None when nothing answered.
+
+    session_id: a Zyte session that has already rendered a page of the site. headers: sent on to the site.
 
     Proxy mode doesn't say where a redirect ended, so the response carries the URL asked for."""
+    name = url.split("?")[0]  # for the logs: a signed link's query is a pass to the file
     started = time()
     reserved, out_of_time = 0, False
+    request_headers = {**(headers or {}), "Zyte-File-Download": "True"}
+    if session_id:
+        request_headers["Zyte-Session-ID"] = session_id
 
     def on_size(size):
         # The size isn't known up front (chunked), so a big file takes its share of the byte budget as it grows
@@ -1951,18 +1969,18 @@ def _download_pdf_in_session(url, session_id):
             return
         left = time_left()
         if left is not None and left < RANGE_STORE_SECONDS:
-            raise DeadlineExceeded(f"no time left to store {url}: {size} bytes in {elapsed(started, 1)} s")
+            raise DeadlineExceeded(f"no time left to store {name}: {size} bytes in {elapsed(started, 1)} s")
         if size > RANGE_MAX_PDF_BYTES:
             raise _FileTooBig(f"over {RANGE_MAX_PDF_BYTES} bytes")
         while reserved < size:
-            if not _reserve_range_bytes(RANGE_CHUNK_BYTES, url):
+            if not _reserve_range_bytes(RANGE_CHUNK_BYTES, name):
                 raise _FileTooBig("no room for another big PDF now")
             reserved += RANGE_CHUNK_BYTES
 
     try:
         resp, body = get_within_budget(
             url,
-            headers={"Zyte-File-Download": "True", "Zyte-Session-ID": session_id},
+            headers=request_headers,
             connect_timeout=ZYTE_TIMEOUT[0],
             read_timeout=ZYTE_TIMEOUT[1],
             verify=ZYTE_PROXY_CA_BUNDLE,
@@ -1970,23 +1988,23 @@ def _download_pdf_in_session(url, session_id):
             on_size=on_size,
         )
     except _FileTooBig as e:
-        logger.info(f"Not fetching {url}: {e}")
+        logger.info(f"Not fetching {name}: {e}")
         return 520, None
     except DeadlineExceeded:
         out_of_time = True
     except Exception as e:
         # No error leaves this block, and only its type is logged: its text and its frames, which Sentry copies, can hold
         # the proxy's URL, and so the key
-        logger.warning(f"File download of {url} failed: {type(e).__name__}")
+        logger.warning(f"File download of {name} failed: {type(e).__name__}")
         return None, None
     finally:
         _release_range_bytes(reserved)
     if out_of_time:
-        raise DeadlineExceeded(f"file download of {url} ran out of time after {elapsed(started, 1)} s")
+        raise DeadlineExceeded(f"file download of {name} ran out of time after {elapsed(started, 1)} s")
     if resp.status_code != 200 or not has_pdf_magic(body):
-        logger.info(f"File download of {url}: no PDF, {resp.status_code} {resp.headers.get('Zyte-Error-Title', '')}")
+        logger.info(f"File download of {name}: no PDF, {resp.status_code} {resp.headers.get('Zyte-Error-Title', '')}")
         return resp.status_code, None
-    logger.info(f"File download of {url}: {len(body)} bytes in {elapsed(started, 1)} s")
+    logger.info(f"File download of {name}: {len(body)} bytes in {elapsed(started, 1)} s")
     return 200, ResponseObject(
         content=body,
         headers=[{"name": k, "value": v} for k, v in resp.headers.items()],
@@ -2004,7 +2022,7 @@ def _fetch_via_landing_page(direct_pdf_url, doi):
     3. Fetch the citation URL with the same session id; Zyte routes both
        calls through the same egress IP and persists cookies, which is what
        the bot protection requires. First as a file download, which has no
-       10 MB limit (_download_pdf_in_session); an answer that isn't a PDF is
+       10 MB limit (_download_pdf); an answer that isn't a PDF is
        asked for again through the API, which names the final URL.
 
     Returns a ResponseObject. The body may be a PDF (`%PDF-` bytes) or HTML
@@ -2055,7 +2073,7 @@ def _fetch_via_landing_page(direct_pdf_url, doi):
     logger.info(f"Landing-page rewrite: landing={landing_url} citation_pdf_url={citation_url}")
 
     # Step 2: the PDF with the same session, as a file download
-    status, pdf = _download_pdf_in_session(citation_url, session_id)
+    status, pdf = _download_pdf(citation_url, session_id)
     if pdf is not None:
         return pdf
     if status == 520:  # a ban, or too big for us; it ended the session, so the API could only answer 422
@@ -2148,9 +2166,11 @@ def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60, doi=None)
       1. browserHtml render of the viewer URL with a fresh session id;
          networkCapture intercepts the browser's `main.pdf` request (its URL and
          request headers). The captured response body is the stub -- ignored.
-      2. httpResponseBody fetch of the captured signed URL, replaying the
-         captured request headers, in the SAME session so the egress IP and
-         fingerprint match. This returns `%PDF-` bytes.
+      2. file download (_download_pdf: no 10 MB limit) of the captured signed
+         URL, replaying the captured request headers, in the SAME session so
+         the egress IP and fingerprint match. This returns `%PDF-` bytes;
+         without those headers it was the security page 5 times of 6 (27 Dec).
+         12 failed links, mostly 10-24 MB: 9 PDFs, 1 with the API's plain fetch.
 
     With an Elsevier DOI the session first renders https://doi.org/<doi>, the way a reader arrives. Since 21 Dec 2026
     pdf.sciencedirectassets.com puts a "Security verification" page before the file, and a fresh session that opens the
@@ -2247,42 +2267,14 @@ def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60, doi=None)
             capture = captures[-1]
             signed_url = capture.get("url") or ""
             req_headers = (capture.get("request") or {}).get("headers") or {}
-            # Zyte returns request headers as a {name: value} map; convert to the
-            # customHttpRequestHeaders list shape.
-            custom_headers = [{"name": name, "value": value}
-                              for name, value in req_headers.items()]
-
-            step2_params = {
-                "url": signed_url,
-                "httpResponseBody": True,
-                "httpResponseHeaders": True,
-                "customHttpRequestHeaders": custom_headers,
-                "session": {"id": session_id},
-            }
-            try:
-                step2_resp = requests.post(
-                    zyte_api_url, auth=(zyte_api_key, ''), json=step2_params,
-                    verify=False, timeout=bounded_timeout((connect_timeout, read_timeout)),
-                )
-            except requests.exceptions.RequestException as exc:
-                logger.warning(f"ScienceDirect PDF step2 failed: {exc}")
+            status, pdf = _download_pdf(signed_url, session_id, req_headers)
+            if pdf is not None:
+                logger.info(f"ScienceDirect PDF recovered ({len(pdf.content)} bytes): {url}")
+                return pdf
+            if status != 200:  # a ban or no answer: start over in a fresh session
+                last_status = 520
                 break
-            step2 = step2_resp.json()
-            if step2.get("status"):
-                last_status = step2.get("status") or 520
-                logger.warning(f"ScienceDirect PDF step2 provider status {last_status}")
-                break
-
-            body = b64decode(step2.get("httpResponseBody", "")) if step2.get("httpResponseBody") else b""
-            if body[:5] == b"%PDF-":
-                logger.info(f"ScienceDirect PDF recovered ({len(body)} bytes): {url}")
-                return ResponseObject(
-                    content=body,
-                    headers=step2.get("httpResponseHeaders", []),
-                    status_code=200,
-                    url=step2.get("url", signed_url),
-                )
-            logger.info(f"ScienceDirect step2 returned non-PDF ({len(body)} bytes, viewer try {viewer_try + 1}); retrying")
+            logger.info(f"ScienceDirect step2 returned no PDF (viewer try {viewer_try + 1}); retrying")
 
     return ResponseObject(content=b"", headers=[], status_code=last_status or 520, url=url)
 

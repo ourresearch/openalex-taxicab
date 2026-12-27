@@ -247,7 +247,8 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertFalse(_is_sciencedirect_pdf_url("https://doi.org/10.1016/j.jmaa.2018.03.023"))
 
     def _run_sciencedirect(self, url, doi, responses):
-        """http_get with Zyte's answers replayed in order; returns (response, the JSON of each Zyte call)."""
+        """http_get with Zyte's answers replayed in order; returns (response, each Zyte call: its JSON, or for a file
+        download, whose answer is a (status, body) pair, its url, headers and session)."""
         captured = []
 
         class FakeResponse:
@@ -261,7 +262,15 @@ class ScienceDirectUrlTests(unittest.TestCase):
             captured.append(kwargs["json"])
             return FakeResponse(responses[len(captured) - 1])
 
-        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post):
+        def fake_get(url, headers=None, **kwargs):
+            captured.append({"url": url, "headers": headers, "session": {"id": headers["Zyte-Session-ID"]}})
+            status, body = responses[len(captured) - 1]
+            if status is None:
+                raise requests.exceptions.ConnectionError("gone")
+            return Mock(status_code=status, content=body, headers={"content-type": "application/pdf"}, url=url)
+
+        with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
+                patch("openalex_taxicab.http_cache.requests.get", side_effect=fake_get):
             response = http_get(url, doi=doi)
         self.assertEqual(len(captured), len(responses))
         return response, captured
@@ -285,12 +294,7 @@ class ScienceDirectUrlTests(unittest.TestCase):
         }
 
     def _sd_replay(self, body=b"%PDF-1.7\nbody\n%%EOF"):
-        return {
-            "statusCode": 200,
-            "url": self.SD_SIGNED_URL,
-            "httpResponseHeaders": [{"name": "Content-Type", "value": "application/pdf"}],
-            "httpResponseBody": base64.b64encode(body).decode(),
-        }
+        return 200, body
 
     def test_sciencedirect_enters_by_doi_then_viewer_then_replay(self):
         response, calls = self._run_sciencedirect(
@@ -300,11 +304,10 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertTrue(calls[0]["browserHtml"] and calls[1]["browserHtml"])
         # every call of an attempt shares one session
         self.assertEqual(len({c["session"]["id"] for c in calls}), 1)
-        # the replay carries the captured headers (map -> list shape)
-        self.assertEqual(
-            calls[2]["customHttpRequestHeaders"],
-            [{"name": "referer", "value": self.SD_PDF_URL}, {"name": "user-agent", "value": "Zyte"}],
-        )
+        # the file is a download (no 10 MB limit) with the captured headers: without them it is the security page
+        self.assertEqual(calls[2]["headers"], {
+            "referer": self.SD_PDF_URL, "user-agent": "Zyte",
+            "Zyte-File-Download": "True", "Zyte-Session-ID": calls[0]["session"]["id"]})
         self.assertTrue(response.content.startswith(b"%PDF-"))
         self.assertEqual(response.status_code, 200)
 
@@ -316,7 +319,8 @@ class ScienceDirectUrlTests(unittest.TestCase):
 
     def test_sciencedirect_retry_on_520_uses_fresh_session(self):
         banned = {"status": 520, "detail": "ban-free response unavailable"}
-        for first_attempt in ([banned], [self.SD_LANDING, banned], [self.SD_LANDING, self._sd_viewer(), banned]):
+        for first_attempt in ([banned], [self.SD_LANDING, banned], [self.SD_LANDING, self._sd_viewer(), (520, b"{}")],
+                              [self.SD_LANDING, self._sd_viewer(), (None, b"")]):
             n = len(first_attempt)
             response, calls = self._run_sciencedirect(
                 self.SD_PDF_URL, self.SD_DOI,
@@ -345,6 +349,20 @@ class ScienceDirectUrlTests(unittest.TestCase):
         response, _ = self._run_sciencedirect(
             self.SD_PDF_URL, self.SD_DOI, [self.SD_LANDING, self._sd_viewer(), check, self._sd_viewer(), check] * 3)
         self.assertEqual((response.status_code, response.content), (520, b""))
+
+    def test_sciencedirect_download_that_keeps_failing_is_a_520(self):
+        # a 503 would make http_get's own retry skip this recipe and store the viewer's stub
+        for answer in ((503, b""), (None, b""), (520, b"{}")):
+            response, _ = self._run_sciencedirect(
+                self.SD_PDF_URL, self.SD_DOI, [self.SD_LANDING, self._sd_viewer(), answer] * 3)
+            self.assertEqual((response.status_code, response.content), (520, b""))
+
+    def test_sciencedirect_signed_query_stays_out_of_the_logs(self):
+        with self.assertLogs(http_cache.logger, "INFO") as logs:
+            self._run_sciencedirect(self.SD_PDF_URL, self.SD_DOI,
+                                    [self.SD_LANDING, self._sd_viewer(), (520, b"{}")] * 2
+                                    + [self.SD_LANDING, self._sd_viewer(), self._sd_replay()])
+        self.assertNotIn("fake-test-token", "".join(logs.output))
 
     def test_sciencedirect_paywall_html_passes_through(self):
         response, calls = self._run_sciencedirect(self.SD_PDF_URL, self.SD_DOI, [
@@ -1750,7 +1768,7 @@ class NeurologyLandingPageRouteTests(unittest.TestCase):
             })
 
         with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
-                patch("openalex_taxicab.http_cache._download_pdf_in_session", return_value=(200, None)):
+                patch("openalex_taxicab.http_cache._download_pdf", return_value=(200, None)):
             response = http_get(caller_url, doi=doi)
 
         self.assertEqual(requested[0], f"https://doi.org/{doi}")
@@ -1812,7 +1830,7 @@ class LandingPageSessionViewerTests(unittest.TestCase):
             return Mock(json=lambda payload=payloads[len(requested) - 1]: payload)
 
         with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
-                patch("openalex_taxicab.http_cache._download_pdf_in_session", return_value=(200, None)):
+                patch("openalex_taxicab.http_cache._download_pdf", return_value=(200, None)):
             response = http_get(self.PDF_URL, doi=self.DOI)
         self.assertEqual([r["url"] for r in requested], [f"https://doi.org/{self.DOI}", self.PDF_URL])
         self.assertEqual(len({r["session"]["id"] for r in requested}), 1)
@@ -1931,6 +1949,47 @@ class SessionFileDownloadTests(unittest.TestCase):
     def test_oxford_gets_the_longer_budget(self):
         self.assertTrue(http_cache.needs_longer_budget(self.URL, self.DOI))
         self.assertFalse(http_cache.needs_longer_budget("https://academic.oup.com/nar/article/54/1/1/1", self.DOI))
+
+
+class ZenodoFileDownloadTests(unittest.TestCase):
+    """oxjob #1712: a Zenodo PDF is asked for as a file download, without a session; anything else as before."""
+    URL = "https://zenodo.org/records/24384352/files/sato2026city2graph.pdf"
+
+    def _get(self, url, download):
+        with patch("openalex_taxicab.http_cache._download_pdf", return_value=download) as downloads, \
+                patch("openalex_taxicab.http_cache.call_with_zyte_api", return_value={
+                    "statusCode": 200, "url": url, "httpResponseHeaders": [],
+                    "httpResponseBody": base64.b64encode(b"<html>Restricted</html>").decode()}) as api:
+            return http_get(url), downloads, api
+
+    def test_a_pdf_needs_no_plain_fetch(self):
+        pdf = ResponseObject(content=b"%PDF-1.7\nbody\n%%EOF", headers=[], status_code=200, url=self.URL)
+        response, downloads, api = self._get(self.URL, (200, pdf))
+        self.assertIs(response, pdf)
+        downloads.assert_called_once_with(self.URL)
+        api.assert_not_called()
+
+    def test_no_pdf_goes_on_to_the_plain_fetch(self):
+        for status in (200, 403, 520, None):
+            with self.subTest(status=status):
+                response, _, api = self._get(self.URL, (status, None))
+                api.assert_called_once()
+                self.assertIn("Restricted", response.content)
+
+    def test_only_pdf_links_of_records(self):
+        for url in (self.URL, self.URL + "?download=1", "https://zenodo.org/records/1/files/a%20b.PDF"):
+            self.assertTrue(http_cache._is_zenodo_pdf_url(url), url)
+        for url in ("https://zenodo.org/records/24384352", "https://zenodo.org/records/1/files/data.zip",
+                    "https://example.org/?u=https://zenodo.org/records/1/files/a.pdf",
+                    "https://zenodo.org/records/1/files/data.zip?name=a.pdf"):
+            self.assertFalse(http_cache._is_zenodo_pdf_url(url), url)
+
+    def test_no_session_header_without_a_session(self):
+        with patch("openalex_taxicab.http_cache.requests.get", return_value=Mock(
+                status_code=200, content=b"%PDF-1.7\nbody\n%%EOF", headers={})) as get:
+            status, pdf = http_cache._download_pdf(self.URL)
+        self.assertEqual((status, pdf.url), (200, self.URL))
+        self.assertEqual(get.call_args.kwargs["headers"], {"Zyte-File-Download": "True"})
 
 
 # Elsevier linkinghub's "Redirecting" stub as stored (taxicab_id 3a22c679-f8f3-4f13-8569-390abe45ff86), trimmed
