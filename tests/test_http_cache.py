@@ -1,6 +1,9 @@
 import base64
+import http.server
 import os
 import sys
+import threading
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -267,7 +270,8 @@ class ScienceDirectUrlTests(unittest.TestCase):
             status, body = responses[len(captured) - 1]
             if status is None:
                 raise requests.exceptions.ConnectionError("gone")
-            return Mock(status_code=status, content=body, headers={"content-type": "application/pdf"}, url=url)
+            return Mock(status_code=status, headers={"content-type": "application/pdf"}, url=url,
+                        iter_content=lambda n: iter([body]))
 
         with patch("openalex_taxicab.http_cache.requests.post", side_effect=fake_post), \
                 patch("openalex_taxicab.http_cache.requests.get", side_effect=fake_get):
@@ -289,7 +293,8 @@ class ScienceDirectUrlTests(unittest.TestCase):
             "networkCapture": [{
                 "url": signed,
                 "httpResponseBody": base64.b64encode(b"<!doctype html>stub").decode(),
-                "request": {"headers": {"referer": self.SD_PDF_URL, "user-agent": "Zyte"}},
+                "request": {"headers": {"referer": self.SD_PDF_URL, "user-agent": "Zyte", ":authority": "x", "Host": "x",
+                                        "range": "bytes=0-1", "Accept-Encoding": "gzip, br;q=0.9, zstd"}},
             } for signed in signed_urls or (self.SD_SIGNED_URL,)],
         }
 
@@ -306,7 +311,7 @@ class ScienceDirectUrlTests(unittest.TestCase):
         self.assertEqual(len({c["session"]["id"] for c in calls}), 1)
         # the file is a download (no 10 MB limit) with the captured headers: without them it is the security page
         self.assertEqual(calls[2]["headers"], {
-            "referer": self.SD_PDF_URL, "user-agent": "Zyte",
+            "referer": self.SD_PDF_URL, "user-agent": "Zyte", "Accept-Encoding": "gzip",
             "Zyte-File-Download": "True", "Zyte-Session-ID": calls[0]["session"]["id"]})
         self.assertTrue(response.content.startswith(b"%PDF-"))
         self.assertEqual(response.status_code, 200)
@@ -356,6 +361,12 @@ class ScienceDirectUrlTests(unittest.TestCase):
             response, _ = self._run_sciencedirect(
                 self.SD_PDF_URL, self.SD_DOI, [self.SD_LANDING, self._sd_viewer(), answer] * 3)
             self.assertEqual((response.status_code, response.content), (520, b""))
+
+    def test_sciencedirect_file_refused_for_size_does_not_start_over(self):
+        with patch("openalex_taxicab.http_cache.RANGE_MAX_PDF_BYTES", 10):
+            response, _ = self._run_sciencedirect(
+                self.SD_PDF_URL, self.SD_DOI, [self.SD_LANDING, self._sd_viewer(), self._sd_replay()])
+        self.assertEqual((response.status_code, response.content), (520, b""))
 
     def test_sciencedirect_signed_query_stays_out_of_the_logs(self):
         with self.assertLogs(http_cache.logger, "INFO") as logs:
@@ -1919,6 +1930,39 @@ class SessionFileDownloadTests(unittest.TestCase):
             response, posts, _ = self._get(body=body)
         self.assertEqual((response.status_code, len(posts)), (520, 1))
 
+    def _download(self, size, content_length=False, budget=None):
+        """_download_pdf of a fake `size`-byte file: (status, bytes read, closed)."""
+        read, chunk = [], b"%PDF-" + b"x" * (1_000_000 - 5)
+
+        def chunks(n):
+            for start in range(0, size, len(chunk)):
+                read.append(min(len(chunk), size - start))
+                yield chunk[:read[-1]]
+
+        resp = Mock(status_code=200, headers={"Content-Length": str(size)} if content_length else {}, raw=None,
+                    iter_content=chunks)
+        deadline.start(budget=budget) if budget else deadline.clear()
+        try:
+            with patch("openalex_taxicab.http_cache.requests.get", return_value=resp):
+                status, _ = http_cache._download_pdf(self.URL)
+        finally:
+            deadline.clear()
+        self.assertEqual(http_cache._range_bytes_in_flight, 0)
+        return status, sum(read), resp.close.called
+
+    def test_the_size_limit_holds_with_and_without_a_budget(self):
+        for budget in (None, 60):
+            for size in (92_000_000, 92_500_000, 100_000_000):  # 11 whole 8 MiB reservations end at 92.3 MB
+                with self.subTest(budget=budget, size=size):
+                    self.assertEqual(self._download(size, budget=budget)[:2], (200, size))
+            with self.subTest(budget=budget, size="over"):
+                status, read, closed = self._download(150_000_000, budget=budget)
+                self.assertEqual((status, closed), (http_cache.FILE_REFUSED, True))
+                self.assertLessEqual(read, 101_000_000)
+                # a size the site names is refused before the body
+                self.assertEqual(self._download(100_000_001, content_length=True, budget=budget),
+                                 (http_cache.FILE_REFUSED, 0, True))
+
     def test_a_broken_connection_falls_back_to_the_api_and_never_logs_the_key(self):
         error = requests.exceptions.ProxyError("Cannot connect to https://k3y:@api.zyte.com:8014")
         with self.assertLogs(http_cache.logger, "WARNING") as logs:
@@ -1966,7 +2010,7 @@ class ZenodoFileDownloadTests(unittest.TestCase):
         pdf = ResponseObject(content=b"%PDF-1.7\nbody\n%%EOF", headers=[], status_code=200, url=self.URL)
         response, downloads, api = self._get(self.URL, (200, pdf))
         self.assertIs(response, pdf)
-        downloads.assert_called_once_with(self.URL)
+        downloads.assert_called_once_with(self.URL, first_byte_timeout=http_cache.ZENODO_FIRST_BYTE_SECONDS)
         api.assert_not_called()
 
     def test_no_pdf_goes_on_to_the_plain_fetch(self):
@@ -1975,6 +2019,68 @@ class ZenodoFileDownloadTests(unittest.TestCase):
                 response, _, api = self._get(self.URL, (status, None))
                 api.assert_called_once()
                 self.assertIn("Restricted", response.content)
+
+    def test_a_file_refused_for_size_ends_there(self):
+        response, _, api = self._get(self.URL, (http_cache.FILE_REFUSED, None))
+        self.assertEqual(response.status_code, 520)
+        api.assert_not_called()
+
+    def test_a_render_keeps_its_route(self):
+        with patch("openalex_taxicab.http_cache._may_be_big_file", return_value=False):
+            _, downloads, api = self._get(self.URL, (200, None))
+        downloads.assert_not_called()
+        api.assert_called_once()
+
+    def _slow_server(self, first_byte, between):
+        """A local site that waits before its answer, and again between the two halves of its body."""
+        body = b"%PDF-1.7\n" + b"x" * 200_000 + b"\n%%EOF"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    time.sleep(first_byte)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body[:100_000])
+                    self.wfile.flush()
+                    time.sleep(between)
+                    self.wfile.write(body[100_000:])
+                except OSError:
+                    pass  # the client gave up
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/a.pdf", body
+
+    def test_a_late_first_byte_leaves_time_for_the_plain_fetch(self):
+        real_get = requests.get
+        slow, _ = self._slow_server(first_byte=2, between=0)
+        deadline.start(budget=20)
+        self.addCleanup(deadline.clear)
+        with patch("openalex_taxicab.http_cache.requests.get",
+                   side_effect=lambda url, **k: real_get(slow, timeout=k["timeout"], stream=k["stream"])), \
+                patch("openalex_taxicab.http_cache.ZENODO_FIRST_BYTE_SECONDS", 0.5), \
+                patch("openalex_taxicab.http_cache.call_with_zyte_api", return_value={
+                    "statusCode": 200, "url": self.URL, "httpResponseHeaders": [],
+                    "httpResponseBody": base64.b64encode(b"%PDF-1.7\nplain\n%%EOF").decode()}) as api:
+            response = http_get(self.URL)
+        api.assert_called_once()
+        self.assertIn(b"plain", response.content)
+
+    def test_once_bytes_flow_a_pause_longer_than_the_first_byte_cap_is_fine(self):
+        url, body = self._slow_server(first_byte=0, between=1.5)
+        for budget in (None, 20):
+            with self.subTest(budget=budget):
+                deadline.start(budget=budget) if budget else deadline.clear()
+                self.addCleanup(deadline.clear)
+                _, got = http_cache.get_within_budget(url, on_size=lambda n: None, first_byte_timeout=0.5)
+                self.assertEqual(got, body)
 
     def test_only_pdf_links_of_records(self):
         for url in (self.URL, self.URL + "?download=1", "https://zenodo.org/records/1/files/a%20b.PDF"):
@@ -1986,7 +2092,7 @@ class ZenodoFileDownloadTests(unittest.TestCase):
 
     def test_no_session_header_without_a_session(self):
         with patch("openalex_taxicab.http_cache.requests.get", return_value=Mock(
-                status_code=200, content=b"%PDF-1.7\nbody\n%%EOF", headers={})) as get:
+                status_code=200, headers={}, iter_content=lambda n: iter([b"%PDF-1.7\nbody\n%%EOF"]))) as get:
             status, pdf = http_cache._download_pdf(self.URL)
         self.assertEqual((status, pdf.url), (200, self.URL))
         self.assertEqual(get.call_args.kwargs["headers"], {"Zyte-File-Download": "True"})

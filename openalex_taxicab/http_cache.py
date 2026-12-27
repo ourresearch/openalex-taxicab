@@ -148,10 +148,8 @@ class ResponseObject:
                 f'Bad status code for URL {self.url}: {self.status_code}')
 
 
-def _wake_blocked_read(resp):
-    """Shut down the response's socket so a thread blocked reading it returns at once. close() from
-    another thread does not wake that read: it waits out its own read timeout, up to ~40 s past the
-    budget (direct downloads ran to 93 s on 18 Oct, oxjob #1712)."""
+def _socket_of(resp):
+    """The open socket a streamed response is read from, or None."""
     raw = getattr(resp, "raw", None)
     conn = getattr(raw, "connection", None) or getattr(raw, "_connection", None)
     sock = getattr(conn, "sock", None)
@@ -163,6 +161,14 @@ def _wake_blocked_read(resp):
     # Through a TLS proxy the socket is urllib3's SSLTransport, which has no shutdown(); the real one is inside it
     while sock is not None and not hasattr(sock, "shutdown"):
         sock = getattr(sock, "socket", None)
+    return sock
+
+
+def _wake_blocked_read(resp):
+    """Shut down the response's socket so a thread blocked reading it returns at once. close() from
+    another thread does not wake that read: it waits out its own read timeout, up to ~40 s past the
+    budget (direct downloads ran to 93 s on 18 Oct, oxjob #1712)."""
+    sock = _socket_of(resp)
     if sock is None:
         return
     try:
@@ -195,7 +201,7 @@ def _body_chunks(resp, url, max_bytes):
 
 
 def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, verify=False, session=None, proxies=None,
-                      on_size=None, max_bytes=None):
+                      on_size=None, max_bytes=None, first_byte_timeout=None):
     """Direct GET that returns within the request budget: (response, body bytes).
 
     A requests timeout bounds the connect and each read, not the whole call: with both set to the
@@ -207,24 +213,22 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
     on_size: called with the bytes read so far as a body streams in; what it raises stops the download.
     max_bytes: raise FileRefused instead of reading a video, audio or a bigger body. Direct fetches read 363 MB to
     1.5 GB files into memory, and the killed gunicorn worker lost its other fetches (oxjob #1712).
+    first_byte_timeout: a shorter wait for the answer to start; once the body comes, read_timeout and the budget apply.
     """
     get = (session or requests).get
     left = time_left()
     if left is None:
-        resp = get(url, headers=headers, timeout=(connect_timeout, read_timeout), verify=verify, proxies=proxies,
-                   stream=max_bytes is not None)
-        if max_bytes is None:
-            return resp, resp.content
-        try:
-            return resp, b"".join(_body_chunks(resp, url, max_bytes))
-        except Exception:
-            resp.close()
-            raise
-    if left < MIN_CALL_SECONDS:
+        connect, read = connect_timeout, read_timeout
+    elif left < MIN_CALL_SECONDS:
         raise DeadlineExceeded(f"request budget spent ({left:.1f} s left)")
-    connect = min(connect_timeout, 10.0, left / 4)
-    first_byte = max(min(read_timeout, left - connect), 0.5)
-    resp = get(url, headers=headers, timeout=(connect, first_byte), verify=verify, stream=True, proxies=proxies)
+    else:
+        connect = min(connect_timeout, 10.0, left / 4)
+        read = max(min(read_timeout, left - connect), 0.5)
+    first_byte = read if first_byte_timeout is None else min(read, first_byte_timeout)
+    stream = left is not None or on_size is not None or max_bytes is not None
+    resp = get(url, headers=headers, timeout=(connect, first_byte), verify=verify, stream=stream, proxies=proxies)
+    if not stream:
+        return resp, resp.content
 
     out_of_time = threading.Event()
 
@@ -232,13 +236,19 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
         out_of_time.set()  # the loop below stops at its next chunk; a read that waits for bytes has to be woken
         _wake_blocked_read(resp)
 
-    timer = threading.Timer(max((time_left() or 0) - 0.5, 0.1), stop_download)
-    timer.start()
+    timer = None
+    if left is not None:
+        timer = threading.Timer(max((time_left() or 0) - 0.5, 0.1), stop_download)
+        timer.start()
     try:
         chunks, size = [], 0
         for chunk in _body_chunks(resp, url, max_bytes):
             if out_of_time.is_set():
                 break
+            if not chunks and first_byte < read:
+                sock = _socket_of(resp)
+                if sock is not None:
+                    sock.settimeout(read)
             chunks.append(chunk)
             size += len(chunk)
             if on_size is not None:
@@ -250,7 +260,8 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
             raise DeadlineExceeded(f"direct download of {url} ran out of time") from e
         raise
     finally:
-        timer.cancel()
+        if timer is not None:
+            timer.cancel()
     if out_of_time.is_set():
         resp.close()
         raise DeadlineExceeded(f"direct download of {url} ran out of time")
@@ -1406,11 +1417,14 @@ def http_get(url,
             if big_pdf is not None:
                 return big_pdf
 
-        # oxjob #1712: anything but a PDF (a restricted record's page, a ban, no answer) goes on to the plain fetch
-        if _is_zenodo_pdf_url(url):
-            _, pdf = _download_pdf(url)
+        # oxjob #1712: anything but a PDF (a restricted record's page, a ban, no answer) goes on to the plain fetch,
+        # except a file refused for its size, which that can't return either
+        if _is_zenodo_pdf_url(url) and _may_be_big_file(url, zyte_params):
+            status, pdf = _download_pdf(url, first_byte_timeout=ZENODO_FIRST_BYTE_SECONDS)
             if pdf is not None:
                 return pdf
+            if status == FILE_REFUSED:
+                return ResponseObject(content='', headers=[], status_code=520, url=url)
 
         zyte_api_response = call_with_zyte_api(url, zyte_params)
         good_status_code = zyte_api_response.get('statusCode')
@@ -1931,6 +1945,11 @@ def _is_zenodo_pdf_url(url):
     return bool(_ZENODO_PDF_RE.match(url))
 
 
+# Zyte streams the file: the first byte came in 1-3 s for 14 Zenodo PDFs of 1 to 79 MB (27 Dec). Past this the plain
+# fetch, which gets a small PDF in ~2 s, still has time.
+ZENODO_FIRST_BYTE_SECONDS = 20
+
+
 def _zyte_proxy_ca_bundle():
     """The usual roots (for the proxy itself) plus Zyte's CA (it re-signs the site's TLS), in one file for requests.
     Zyte's: https://docs.zyte.com/_static/zyte-ca.crt, valid to May 2035."""
@@ -1944,13 +1963,32 @@ def _zyte_proxy_ca_bundle():
 ZYTE_PROXY_CA_BUNDLE = _zyte_proxy_ca_bundle()
 
 
-class _FileTooBig(Exception):
-    pass
+# _download_pdf's status for a file it won't take: over RANGE_MAX_PDF_BYTES, or no room for another big one now. Not 520,
+# so a caller can tell it from a ban, which a fresh session may get past. Harvests answer 520 for both.
+FILE_REFUSED = 413
+
+_HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "range"}
 
 
-def _download_pdf(url, session_id=None, headers=None):
+def _replay_headers(captured):
+    """A captured browser request's headers, fit to send with requests: without those that belong to that one
+    connection or body, and asking only for encodings that requests can decode here."""
+    decodable = {e.strip() for e in requests.utils.default_headers()["Accept-Encoding"].split(",")}
+    headers = {}
+    for name, value in captured.items():
+        if name.startswith(":") or name.lower() in _HOP_HEADERS:
+            continue
+        if name.lower() == "accept-encoding":
+            value = ", ".join(e.strip() for e in value.split(",") if e.split(";")[0].strip().lower() in decodable)
+            if not value:
+                continue  # requests sends its own
+        headers[name] = value
+    return headers
+
+
+def _download_pdf(url, session_id=None, headers=None, first_byte_timeout=None):
     """(status, response) for the PDF at url, of any size up to RANGE_MAX_PDF_BYTES. response is None unless the body is
-    a PDF; the status is then Zyte's or the site's, or None when nothing answered.
+    a PDF; the status is then Zyte's or the site's, FILE_REFUSED, or None when nothing answered.
 
     session_id: a Zyte session that has already rendered a page of the site. headers: sent on to the site.
 
@@ -1970,12 +2008,11 @@ def _download_pdf(url, session_id=None, headers=None):
         left = time_left()
         if left is not None and left < RANGE_STORE_SECONDS:
             raise DeadlineExceeded(f"no time left to store {name}: {size} bytes in {elapsed(started, 1)} s")
-        if size > RANGE_MAX_PDF_BYTES:
-            raise _FileTooBig(f"over {RANGE_MAX_PDF_BYTES} bytes")
-        while reserved < size:
-            if not _reserve_range_bytes(RANGE_CHUNK_BYTES, name):
-                raise _FileTooBig("no room for another big PDF now")
-            reserved += RANGE_CHUNK_BYTES
+        while reserved < size:  # size is at most RANGE_MAX_PDF_BYTES (max_bytes below)
+            step = min(RANGE_CHUNK_BYTES, RANGE_MAX_PDF_BYTES - reserved)
+            if not _reserve_range_bytes(step, name):
+                raise FileRefused("no room for another big PDF now")
+            reserved += step
 
     try:
         resp, body = get_within_budget(
@@ -1986,10 +2023,12 @@ def _download_pdf(url, session_id=None, headers=None):
             verify=ZYTE_PROXY_CA_BUNDLE,
             proxies=dict.fromkeys(("http", "https"), f"https://{zyte_key.current()}:@{ZYTE_PROXY_HOST}"),
             on_size=on_size,
+            max_bytes=RANGE_MAX_PDF_BYTES,
+            first_byte_timeout=first_byte_timeout,
         )
-    except _FileTooBig as e:
-        logger.info(f"Not fetching {name}: {e}")
-        return 520, None
+    except FileRefused as e:
+        logger.info(f"Not fetching {name}: {str(e).replace(url, name)}")
+        return FILE_REFUSED, None
     except DeadlineExceeded:
         out_of_time = True
     except Exception as e:
@@ -2076,7 +2115,7 @@ def _fetch_via_landing_page(direct_pdf_url, doi):
     status, pdf = _download_pdf(citation_url, session_id)
     if pdf is not None:
         return pdf
-    if status == 520:  # a ban, or too big for us; it ended the session, so the API could only answer 422
+    if status in (520, FILE_REFUSED):  # a ban ended the session (the API could only answer 422); a refusal is final
         return ResponseObject(content=b'', headers=[], status_code=520, url=citation_url)
 
     # Not a PDF (a closed article's page, an error page) or no answer: the API's plain fetch
@@ -2267,10 +2306,12 @@ def _fetch_sciencedirect_pdf(url, connect_timeout=10, read_timeout=60, doi=None)
             capture = captures[-1]
             signed_url = capture.get("url") or ""
             req_headers = (capture.get("request") or {}).get("headers") or {}
-            status, pdf = _download_pdf(signed_url, session_id, req_headers)
+            status, pdf = _download_pdf(signed_url, session_id, _replay_headers(req_headers))
             if pdf is not None:
                 logger.info(f"ScienceDirect PDF recovered ({len(pdf.content)} bytes): {url}")
                 return pdf
+            if status == FILE_REFUSED:  # a fresh session would find the same file
+                return ResponseObject(content=b"", headers=[], status_code=520, url=url)
             if status != 200:  # a ban or no answer: start over in a fresh session
                 last_status = 520
                 break
