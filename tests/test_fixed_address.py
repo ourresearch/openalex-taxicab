@@ -24,6 +24,7 @@ PROXY = "https://user:pw@harvester-proxy.example.org:3129"
 def answer(url, status=200, content=PAGE):
     resp = MagicMock()
     resp.content = content
+    resp.iter_content = lambda size: iter([content])
     resp.headers = {"Content-Type": "text/html"}
     resp.status_code = status
     resp.url = url

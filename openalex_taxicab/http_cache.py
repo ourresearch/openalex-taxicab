@@ -171,8 +171,31 @@ def _wake_blocked_read(resp):
         pass  # already closed
 
 
+class FileRefused(ValueError):
+    """The site answered with a file we don't take: too big, or video or audio. Not a RequestException, so it never
+    falls back to Zyte; the harvest answers 400 (oxjob #1712)."""
+
+
+def _body_chunks(resp, url, max_bytes):
+    """The body as it streams in. With max_bytes, raises FileRefused for video, audio and anything over it, before the
+    body when the headers say so; the caller closes the response."""
+    if max_bytes is not None:
+        kind = resp.headers.get("Content-Type") or ""
+        if kind.strip().lower().startswith(("video/", "audio/")):
+            raise FileRefused(f"Not a page or PDF from {url}: {kind}")
+        length = resp.headers.get("Content-Length") or ""
+        if length.isdecimal() and int(length) > max_bytes:
+            raise FileRefused(f"File too big from {url}: over {max_bytes} bytes")
+    size = 0
+    for chunk in resp.iter_content(64 * 1024):
+        size += len(chunk)
+        if max_bytes is not None and size > max_bytes:  # Content-Length can be missing, or count compressed bytes
+            raise FileRefused(f"File too big from {url}: over {max_bytes} bytes")
+        yield chunk
+
+
 def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, verify=False, session=None, proxies=None,
-                      on_size=None):
+                      on_size=None, max_bytes=None):
     """Direct GET that returns within the request budget: (response, body bytes).
 
     A requests timeout bounds the connect and each read, not the whole call: with both set to the
@@ -182,12 +205,21 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
     when the budget runs out; that raises DeadlineExceeded (the harvest answers 504).
 
     on_size: called with the bytes read so far as a body streams in; what it raises stops the download.
+    max_bytes: raise FileRefused instead of reading a video, audio or a bigger body. Direct fetches read 363 MB to
+    1.5 GB files into memory, and the killed gunicorn worker lost its other fetches (oxjob #1712).
     """
     get = (session or requests).get
     left = time_left()
     if left is None:
-        resp = get(url, headers=headers, timeout=(connect_timeout, read_timeout), verify=verify, proxies=proxies)
-        return resp, resp.content
+        resp = get(url, headers=headers, timeout=(connect_timeout, read_timeout), verify=verify, proxies=proxies,
+                   stream=max_bytes is not None)
+        if max_bytes is None:
+            return resp, resp.content
+        try:
+            return resp, b"".join(_body_chunks(resp, url, max_bytes))
+        except Exception:
+            resp.close()
+            raise
     if left < MIN_CALL_SECONDS:
         raise DeadlineExceeded(f"request budget spent ({left:.1f} s left)")
     connect = min(connect_timeout, 10.0, left / 4)
@@ -204,7 +236,7 @@ def get_within_budget(url, headers=None, connect_timeout=60, read_timeout=60, ve
     timer.start()
     try:
         chunks, size = [], 0
-        for chunk in resp.iter_content(64 * 1024):
+        for chunk in _body_chunks(resp, url, max_bytes):
             if out_of_time.is_set():
                 break
             chunks.append(chunk)
@@ -797,6 +829,7 @@ def _fetch_from_fixed_address(url, verify):
             verify=verify,
             session=fixed_address.session(),
             proxies=fixed_address.proxies(),
+            max_bytes=RANGE_MAX_PDF_BYTES,
         )
     except requests.exceptions.RequestException as e:
         logger.warning(f"Fixed-address fetch failed for {url}: {e}; using the usual route")
@@ -1218,6 +1251,7 @@ def http_get(url,
                     connect_timeout=connect_timeout,
                     read_timeout=read_timeout,
                     verify=verify,
+                    max_bytes=RANGE_MAX_PDF_BYTES,
                 )
                 r = ResponseObject(
                     content=direct_body,
@@ -1271,6 +1305,7 @@ def http_get(url,
                                 connect_timeout=connect_timeout,
                                 read_timeout=read_timeout,
                                 verify=verify,
+                                max_bytes=RANGE_MAX_PDF_BYTES,
                             )
                             if pdf_resp.status_code == 200 and pdf_body[:5] == b'%PDF-':
                                 r.content = pdf_body

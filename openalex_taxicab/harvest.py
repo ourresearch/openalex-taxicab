@@ -15,7 +15,7 @@ import requests.exceptions
 import tenacity
 
 from . import deadline, page_class, zyte_key
-from .http_cache import http_get, needs_longer_budget
+from .http_cache import FileRefused, http_get, needs_longer_budget
 from .log import _make_logger
 from .pdf_end import pdf_end
 from .util import guess_mime_type, has_pdf_magic
@@ -386,6 +386,8 @@ class Harvester:
         springermedizin.de: 8 of 8 on 29 Oct 2026; eLife PDFs too); JSTOR, PyPI and Scribd wall both (oxjob #1790)."""
         try:
             direct = http_get(url, ask_slowly=True, doi=doi, force_direct=True)
+        except FileRefused:  # final: the wall's answer would have the page asked for again (oxjob #1712)
+            raise
         except Exception as e:
             logger.info(f"Direct fetch past Fastly's challenge failed for {url}: {e}")
             return walled
