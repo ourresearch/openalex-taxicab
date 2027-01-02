@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>安全验证</title>
+
+    <link rel="stylesheet" href="/js/tac/css/tac.css">
+    <style>
+        #captcha-container {
+            width: 300px;
+            margin: 100px auto;
+        }
+
+        #tianai-captcha-slider-close-btn { display: none; }
+    </style>
+
+    <script type="text/javascript" src="https://public.xml-journal.net/rh-public/js/captcha/load.min.js"></script>
+    <script type="text/javascript" src="/js/tac/js/tac.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+            background: #f5f7fa;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .captcha-container {
+            background: #fff;
+            border-radius: 8px;
+            box-shadow: 0 2px 12px rgba(0,0,0,0.1);
+            padding: 40px;
+            max-width: 480px;
+            width: 90%;
+            text-align: center;
+        }
+        .captcha-title {
+            font-size: 22px;
+            color: #333;
+            margin-bottom: 16px;
+        }
+        .captcha-desc {
+            font-size: 14px;
+            color: #666;
+            margin-bottom: 24px;
+            line-height: 1.6;
+        }
+        #captcha-container {
+            margin: 0 auto;
+        }
+        .captcha-success {
+            display: none;
+            padding: 30px 0;
+        }
+        .success-text {
+            font-size: 20px;
+            color: #52c41a;
+            margin-bottom: 12px;
+        }
+        .success-hint {
+            font-size: 14px;
+            color: #999;
+        }
+        .aliyunCaptcha-logo, [class*="aliyunCaptcha_logo"], [class*="brand"] {
+            display: none !important;
+        }
+    </style>
+</head>
+<body data-context-path="" data-redirect-url="/article/doi/10.16469/j.css.2013.01.006"
+      data-from="" data-download-url="">
+    <div class="captcha-container">
+        <div id="captcha-area">
+            <h2 class="captcha-title">安全验证</h2>
+            <p class="captcha-desc" id="captcha-desc-text">
+                您的访问频率较高，请完成安全验证后继续访问。
+            </p>
+            <div id="captcha-container"></div>
+        </div>
+        <div class="captcha-success" id="captcha-success">
+            <div class="success-text">✓ 验证成功</div>
+            <div class="success-hint" id="success-hint-text">请返回原页面继续操作</div>
+        </div>
+    </div>
+
+    <script src="/style/js/jquery-3.6.3.min.js"></script>
+
+    <script>
+        // 业务参数由后端做 HTML 实体转义后写入 <body> 的 data-* 属性，
+        // 此处只读取浏览器已解码的纯文本，不参与 JS 语法解析，从根源上消除 <script> 内的用户输入回显点
+        var ds = document.body.dataset;
+        let contextPath = ds.contextPath || '';
+        let redirectUrl = ds.redirectUrl || '';
+        let fromMode = ds.from || '';
+        let downloadUrl = ds.downloadUrl || '';
+
+        if (fromMode === 'download') {
+            document.getElementById('captcha-desc-text').innerHTML = '您的下载操作需要安全验证，请完成验证。<br>验证成功后将自动开始下载。';
+         }
+
+        const config = {
+            requestCaptchaDataUrl: contextPath + "/captcha/gen",
+            validCaptchaUrl: contextPath + "/captcha/check",
+            bindEl: "#captcha-container",
+            validSuccess: function(res, c, tac) {
+                tac.destroyWindow();
+                console.log("验证成功", res);
+                // 验证通过后跳转到业务页面，或者执行后续逻辑
+                if (fromMode === 'download' && downloadUrl) {
+                    window.location.href = contextPath + downloadUrl;
+                    setTimeout(function() { window.close(); }, 1000);
+                } else if (redirectUrl && redirectUrl !== '') {
+                    window.location.href = contextPath + redirectUrl;
+                } else {
+                    window.close();
+                }
+            },
+            validFail: function(res, c, tac) {
+                tac.reloadCaptcha();
+            },
+            // 刷新按钮回调事件
+            btnRefreshFun: (el, tac) => {
+                console.log("刷新按钮触发事件...")
+                tac.reloadCaptcha();
+            },
+            // 关闭按钮回调事件
+            btnCloseFun: (el, tac) => {
+                console.log("关闭按钮触发事件...")
+                tac.destroyWindow();
+            }
+        };
+
+        // 第二个参数是 style 配置
+        const style = {
+            logoUrl: null,   // ← 去掉 logo
+            moveTrackMaskBgColor: "#f7b645",
+            moveTrackMaskBorderColor: "#ef9c0d"
+        };
+
+        // 页面加载完直接初始化
+        new TAC(config, style).init();
+    </script>
+
+</body>
+</html>

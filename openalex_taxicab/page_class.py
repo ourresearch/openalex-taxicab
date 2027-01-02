@@ -79,8 +79,13 @@ ZENODO_CHECK = ('<title>Verifying', 'zenodo_clear=')
 # pages: 1,581 URLs to 10 Dec, 20 of 20 sampled were this page. Both strings, so an article titled "Challenge
 # Validation" is still an article. MDPI's older Akamai page is the bm-verify refresh above.
 AKAMAI_CRYPTO_CHALLENGE = ('<title>Challenge Validation</title>', 'id="sec-cpt-if"')
+# oxjob #2785: a slider CAPTCHA on many Chinese journal sites ("安全验证", ~5.1 KB, HTTP 200: "your visits are
+# frequent, please pass the check"), on article pages of 52 of 111 sites asked on 2 Jan 2027. Both strings, so an
+# article about security checks is still an article.
+SLIDER_CAPTCHA_ZH = ('<title>安全验证</title>', '/captcha/check')
 # Walls that need every string of a group, for vendors whose single strings could appear on a normal page.
-BOT_WALL_MARKER_GROUPS = [FASTLY_CHALLENGE, SOPHIA_VALIDATION, ZENODO_CHECK, AKAMAI_CRYPTO_CHALLENGE]
+BOT_WALL_MARKER_GROUPS = [FASTLY_CHALLENGE, SOPHIA_VALIDATION, ZENODO_CHECK, AKAMAI_CRYPTO_CHALLENGE,
+                          SLIDER_CAPTCHA_ZH]
 # Chrome's PDF-viewer wrapper: what a browser render returns when the URL serves a PDF (Elsevier society journals'
 # /article/<PII>/pdf, cell.com's /<journal>/pdf/<PII>.pdf). It is evidence that a PDF was served (#1290 scores it so), so
 # it is stored like any page. 125e840 classed it as a wall by mistake (25 Oct 2026, #1790 EXPLORE § 6). Two variants:

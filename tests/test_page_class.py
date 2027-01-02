@@ -61,6 +61,8 @@ SOPHIA_VALIDATION = (Path(__file__).parent / "fixtures" / "soft_block" / "sophia
 # oxjob #1792: Akamai's crypto challenge as stored for an MDPI PDF link (taxicab_id 29695034-8206-4b32-85ec-8f20dda54cca,
 # 1,881 bytes, 10 Dec 2026; its base64 challenge attribute replaced by a short stand-in)
 AKAMAI_CRYPTO = (Path(__file__).parent / "fixtures" / "soft_block" / "akamai_crypto_challenge.html").read_bytes()
+# oxjob #2785: a Chinese slider CAPTCHA, as a journal site answered an article page on 2 Jan 2027
+SLIDER_CAPTCHA_ZH = (Path(__file__).parent / "fixtures" / "soft_block" / "slider_captcha_zh.html").read_bytes()
 # Minimal Zenodo and SophiA record pages (shaped like zenodo.org/records/24609143 and biblioteca.sophia.com.br record pages):
 # neither carries the walls' markers
 ZENODO_RECORD = ("<!DOCTYPE html><html lang=\"en\"><head><title>Population-Based Projections of Place of Death | Zenodo"
@@ -172,6 +174,15 @@ class ClassifyTests(unittest.TestCase):
         # a record that quotes the check's script is still a record
         quoting = ZENODO_RECORD.replace("<p>Description", "<p>document.cookie=\"zenodo_clear=v3.abc\"; Description", 1)
         self.assertEqual(page_class.classify(quoting, "html", 200), "html")
+
+    def test_slider_captcha_zh_is_a_wall(self):
+        self.assertEqual(page_class.classify(SLIDER_CAPTCHA_ZH, "html", 200), "bot_wall")
+        # an article whose title is the CAPTCHA page's, and a real page that links the check, are still articles
+        article = ("<html><head><title>安全验证</title><meta name=\"citation_title\" content=\"安全验证\"></head><body>"
+                   + "<p>摘要：本文研究安全验证。</p>" * 40 + "</body></html>")
+        self.assertEqual(page_class.classify(article, "html", 200), "html")
+        linked = article.replace("<title>安全验证</title>", "<title>青天坪隧道的新奥法施工</title><script>u='/captcha/check'</script>")
+        self.assertEqual(page_class.classify(linked, "html", 200), "html")
 
     def test_sophia_validation_page_is_a_wall(self):
         self.assertEqual(page_class.classify(SOPHIA_VALIDATION, "html", 200), "bot_wall")
